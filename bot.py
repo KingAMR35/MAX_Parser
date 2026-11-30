@@ -1453,7 +1453,11 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
     has_voice_or_circle=any(m.get("type") in ("voice","video_note") for m in send_media)
     caption_pending=bool(actual_text) and not special_sent and not has_voice_or_circle
 
-    album_media = [
+    preserve_original_image = any(
+        media.get("type") == "image" and media.get("send_as_document")
+        for media in send_media
+    )
+    album_media = [] if preserve_original_image else [
         media for media in send_media
         if media.get("type") == "image"
         or (media.get("type") == "video" and _media_is_mp4_file(media))
@@ -1515,7 +1519,18 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
         filename=media.get("filename") or "document.bin"
         try:
             if media_type=="image":
-                if caption_pending and len(msg_text)<=1024:
+                if media.get("send_as_document"):
+                    if caption_pending and len(msg_text)<=1024:
+                        _telegram_call(
+                            bot.send_document, destination_chat_id, obj,
+                            caption=msg_text, parse_mode="HTML",
+                        )
+                        caption_pending=False
+                    else:
+                        _telegram_call(
+                            bot.send_document, destination_chat_id, obj,
+                        )
+                elif caption_pending and len(msg_text)<=1024:
                     _telegram_call(bot.send_photo,destination_chat_id,obj,caption=msg_text,parse_mode="HTML")
                     caption_pending=False
                 else:
@@ -3958,6 +3973,15 @@ def _show_admin_view_record(chat_id, message_id, record, page=0):
         keyboard.add(types.InlineKeyboardButton(
             "📎 Показать оригинал с медиа", callback_data=f"admin_view_copy_{record.get('record_id')}"
         ))
+    if (
+        record.get("source_id")
+        and record.get("origin") != "bot"
+        and not record.get("is_outgoing")
+    ):
+        keyboard.add(types.InlineKeyboardButton(
+            "🔁 Переслать это сообщение ещё раз",
+            callback_data=f"admin_view_reparse_{record.get('record_id')}_{int(page)}",
+        ))
     if _sent_record_is_deletable(record):
         keyboard.add(types.InlineKeyboardButton(
             "🗑 Удалить сообщение", callback_data=f"admin_view_delete_{record.get('record_id')}_{int(page)}"
@@ -4037,6 +4061,17 @@ def _delete_sent_parser_record(record_id):
             remaining.append(int(message_id))
             errors.append(str(error))
     _finish_sent_parser_record(record_id, remaining)
+    if deleted and not remaining:
+        try:
+            _sync_max_send_button(
+                int(record.get("chat_id") or 0),
+                destination_chat_id=target_chat_id,
+            )
+        except Exception as error:
+            debug_logger.warning(
+                "MAX_SEND_BUTTON_REFRESH_AFTER_DELETE_FAILED source_chat_id=%s error_type=%s",
+                record.get("chat_id"), type(error).__name__,
+            )
     return deleted, remaining, (errors[0] if errors else "")
 
 
@@ -7739,7 +7774,7 @@ def _latest_parser_anchor_for_destination(destination_chat_id, eligible_chat_ids
     eligible_chat_ids = {int(value) for value in eligible_chat_ids}
     candidates = []
     for record in _sent_parser_records_snapshot():
-        if str(record.get("origin") or "") == "bot":
+        if str(record.get("origin") or "") == "bot" or record.get("is_outgoing"):
             continue
         try:
             source_chat_id = int(record.get("chat_id") or 0)
@@ -12522,6 +12557,49 @@ def admin_callbacks(call):
             return
         _show_admin_view_posts(
             call.message.chat.id, call.message.message_id, source_chat_id, page=page
+        )
+    elif action.startswith("admin_view_reparse_"):
+        if (
+            not call.message
+            or call.message.chat.type != "private"
+            or int(call.message.chat.id) != int(call.from_user.id)
+            or not is_admin(call.from_user.id)
+        ):
+            bot.answer_callback_query(call.id, "Действие доступно только администратору.", show_alert=True)
+            return
+        try:
+            record_id, page_raw = action[len("admin_view_reparse_"):].rsplit("_", 1)
+            page = int(page_raw)
+        except (TypeError, ValueError):
+            bot.answer_callback_query(call.id, "Не удалось определить сообщение", show_alert=True)
+            return
+        record = _find_sent_parser_record(record_id)
+        if (
+            not record
+            or record.get("origin") == "bot"
+            or record.get("is_outgoing")
+            or not record.get("source_id")
+        ):
+            bot.answer_callback_query(call.id, "Сообщение MAX больше не найдено", show_alert=True)
+            return
+        try:
+            reset = remove_message_cache_entry_for_reparse(
+                int(record.get("chat_id") or 0), record
+            )
+        except Exception as error:
+            reset = False
+            debug_logger.exception(
+                "ADMIN_MAX_MESSAGE_CACHE_RESET_FAILED admin_id=%s record_id=%s",
+                call.from_user.id, record_id,
+            )
+        if not reset:
+            bot.answer_callback_query(call.id, "Не удалось сбросить кэш этого сообщения", show_alert=True)
+        else:
+            bot.answer_callback_query(
+                call.id, "Кэш сброшен. Сообщение будет обработано в следующем цикле парсинга."
+            )
+        _show_admin_view_record(
+            call.message.chat.id, call.message.message_id, record, page=page
         )
     elif action == "admin_view_copy_delete":
         if (

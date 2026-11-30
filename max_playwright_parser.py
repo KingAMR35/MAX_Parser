@@ -44,6 +44,7 @@ photo_cache_by_chat = {}
 recent_post_hashes_by_chat = {}
 message_signatures_by_chat = {}
 message_baseline_by_chat = {}
+forced_reparse_message_ids_by_chat = {}
 MESSAGE_CACHE_LOCK = threading.RLock()
 _MAX_HOME_NAVIGATION_LOCK = threading.Lock()
 _MAX_HOME_FAILURE_UNTIL = 0.0
@@ -329,11 +330,42 @@ def _cap_initial_message_batch(messages: list[dict]) -> list[dict]:
     return ordered[-MAX_INITIAL_MESSAGES_TO_DELIVER:]
 
 
-def _is_older_than_uncached_window(message: dict, now=None) -> bool:
+def _is_forced_reparse_message(message: dict, chat_id=None) -> bool:
+    source_id = str((message or {}).get("source_id") or "").strip()
+    if not source_id:
+        return False
+    try:
+        target_chat_id = int(chat_id if chat_id is not None else (message or {}).get("chat_id") or 0)
+    except (TypeError, ValueError):
+        return False
+    with MESSAGE_CACHE_LOCK:
+        return source_id in forced_reparse_message_ids_by_chat.get(target_chat_id, set())
+
+
+def _is_older_than_uncached_window(message: dict, now=None, chat_id=None) -> bool:
     """Reject stale catch-up rows after a chat already has an initial baseline."""
+    if _is_forced_reparse_message(message, chat_id):
+        return False
     message_datetime = _message_datetime(message)
     if message_datetime is None:
-        return False
+        source_id = str((message or {}).get("source_id") or "").strip()
+        try:
+            target_chat_id = int(chat_id if chat_id is not None else (message or {}).get("chat_id") or 0)
+        except (TypeError, ValueError):
+            target_chat_id = 0
+        baseline = message_baseline_by_chat.get(target_chat_id) or {}
+        high_water_id = baseline.get("high_water_id")
+        if (
+            source_id and not (message or {}).get("source_id_is_index")
+            and high_water_id is not None
+        ):
+            try:
+                # Without a trustworthy date, only an increasing stable MAX ID
+                # can establish that this is a genuinely new message.
+                return int(source_id) <= int(high_water_id)
+            except (TypeError, ValueError):
+                pass
+        return bool(baseline.get("initialized"))
     try:
         timezone = ZoneInfo(MAX_TIMEZONE_ID)
         current = now or datetime.now(timezone)
@@ -393,12 +425,24 @@ def _baseline_for_connection_generation(baseline: dict, generation: str):
     return state, False
 
 
-def _message_is_before_initial_boundary(message: dict, baseline: dict) -> bool:
+def _message_is_before_initial_boundary(message: dict, baseline: dict, chat_id=None) -> bool:
     """Suppress pre-connection history while allowing the recent initial batch and later posts."""
+    if _is_forced_reparse_message(message, chat_id):
+        return False
     identity = _message_baseline_identity(message)
     initial_keys = set(baseline.get("initial_keys") or [])
     if identity in initial_keys:
         return False
+
+    source_id = str(message.get("source_id") or "").strip()
+    high_water_id = baseline.get("high_water_id")
+    if source_id and not message.get("source_id_is_index") and high_water_id is not None:
+        try:
+            # Stable MAX IDs are a stronger ordering signal than the displayed
+            # date: a stale row can inherit a nearby/today date in the DOM.
+            return int(source_id) <= int(high_water_id)
+        except (TypeError, ValueError):
+            pass
 
     boundary_text = str(baseline.get("boundary_datetime") or "").strip()
     if boundary_text:
@@ -410,14 +454,6 @@ def _message_is_before_initial_boundary(message: dict, baseline: dict) -> bool:
                     return True
                 if message_datetime > boundary_datetime:
                     return False
-        except (TypeError, ValueError):
-            pass
-
-    source_id = str(message.get("source_id") or "").strip()
-    high_water_id = baseline.get("high_water_id")
-    if source_id and not message.get("source_id_is_index") and high_water_id is not None:
-        try:
-            return int(source_id) <= int(high_water_id)
         except (TypeError, ValueError):
             pass
 
@@ -2400,9 +2436,11 @@ def cancel_qr_login(login_session):
 
 def load_message_cache():
     global message_cache_by_chat, message_signatures_by_chat, message_baseline_by_chat
+    global forced_reparse_message_ids_by_chat
     message_cache_by_chat.clear()
     message_signatures_by_chat.clear()
     message_baseline_by_chat.clear()
+    forced_reparse_message_ids_by_chat.clear()
     if os.path.exists(SEEN_MESSAGES_FILE):
         try:
             with open(SEEN_MESSAGES_FILE, "r", encoding="utf-8") as f:
@@ -2415,6 +2453,10 @@ def load_message_cache():
                 for chat_id_str, baseline in data.get('baseline_by_chat', {}).items():
                     if isinstance(baseline, dict) and baseline.get("initialized"):
                         message_baseline_by_chat[int(chat_id_str)] = baseline
+                for chat_id_str, source_ids in data.get('forced_reparse_by_chat', {}).items():
+                    forced_reparse_message_ids_by_chat[int(chat_id_str)] = {
+                        str(source_id) for source_id in source_ids if str(source_id).strip()
+                    }
         except Exception:
             message_cache_by_chat = {}
             message_baseline_by_chat = {}
@@ -2427,6 +2469,9 @@ def save_message_cache():
                 'by_chat': {str(k): list(v) for k, v in message_cache_by_chat.items()},
                 'signatures_by_chat': {str(k): list(v) for k, v in message_signatures_by_chat.items()},
                 'baseline_by_chat': {str(k): v for k, v in message_baseline_by_chat.items()},
+                'forced_reparse_by_chat': {
+                    str(k): sorted(v) for k, v in forced_reparse_message_ids_by_chat.items() if v
+                },
             }
             cache_directory = os.path.dirname(os.path.abspath(SEEN_MESSAGES_FILE))
             descriptor, temp_path = tempfile.mkstemp(
@@ -2741,6 +2786,8 @@ def is_new_message(post: dict, chat_id: int = 0) -> bool:
     if not isinstance(chat_id, int):
         print(f"⚠️ Некорректный chat_id в is_new_message: {chat_id}")
         return False
+    if _is_forced_reparse_message(post, chat_id):
+        return True
     cache = message_cache_by_chat.get(chat_id, set())
     source_id = str(post.get("source_id") or "").strip()
     if source_id and not post.get("source_id_is_index"):
@@ -2894,6 +2941,59 @@ def mark_message_seen(post: dict, chat_id: int = 0) -> None:
         legacy_hash = get_legacy_message_hash(post)
         if legacy_hash:
             message_cache_by_chat[chat_id].add(legacy_hash)
+        source_id = str(post.get("source_id") or "").strip()
+        if source_id:
+            forced_reparse_message_ids_by_chat.get(chat_id, set()).discard(source_id)
+            baseline = message_baseline_by_chat.get(chat_id)
+            if baseline and baseline.get("initialized") and not post.get("source_id_is_index"):
+                if re.fullmatch(r"-?\d+", source_id):
+                    try:
+                        current_high_water = baseline.get("high_water_id")
+                        source_numeric = int(source_id)
+                        if current_high_water is None or source_numeric > int(current_high_water):
+                            baseline["high_water_id"] = source_numeric
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+
+
+def remove_message_cache_entry_for_reparse(chat_id: int, record: dict) -> bool:
+    """Forget only one sent MAX post and arm a one-shot replay for the next poll."""
+    try:
+        chat_id = int(chat_id)
+    except (TypeError, ValueError):
+        return False
+    record = record if isinstance(record, dict) else {}
+    source_id = str(record.get("source_id") or "").strip()
+    if not source_id:
+        return False
+    media_hashes = [str(value).strip() for value in record.get("media_hashes") or [] if str(value).strip()]
+    stub = {
+        "source_id": source_id,
+        "source_id_is_index": bool(record.get("source_id_is_index")),
+        "idx": source_id,
+        "name": str(record.get("name") or "Аноним"),
+        "text": str(record.get("full_text") or ""),
+        "date": str(record.get("date") or ""),
+        "time": str(record.get("time") or ""),
+        "location": record.get("location"),
+        "poll": record.get("poll"),
+        "contact": None,
+        "special": {key: record.get(key) for key in ("location", "poll") if record.get(key)},
+        "media_files": [{"hash": value} for value in media_hashes],
+    }
+    stable_key = get_legacy_message_hash(stub)
+    target_key = stable_key or get_message_hash(stub)
+    with MESSAGE_CACHE_LOCK:
+        message_cache_by_chat.setdefault(chat_id, set()).discard(target_key)
+        forced_reparse_message_ids_by_chat.setdefault(chat_id, set()).add(source_id)
+        photo_cache_by_chat.setdefault(chat_id, set()).difference_update(media_hashes)
+    save_message_cache()
+    save_photo_cache()
+    debug_logger.info(
+        "MAX_MESSAGE_CACHE_RESET chat_id=%s source_id=%s removed_keys=%s removed_media=%s",
+        chat_id, source_id, int(bool(target_key)), len(media_hashes),
+    )
+    return True
 
 def is_new_media(data=None, chat_id: int = 0, url=None, media_hash=None) -> bool:
     if not isinstance(chat_id, int):
@@ -2923,6 +3023,7 @@ def clear_chat_cache(chat_id: int):
         message_cache_by_chat.pop(chat_id, None)
         message_signatures_by_chat.pop(chat_id, None)
         message_baseline_by_chat.pop(chat_id, None)
+        forced_reparse_message_ids_by_chat.pop(chat_id, None)
     photo_cache_by_chat.pop(chat_id, None)
     recent_post_hashes_by_chat.pop(chat_id, None)
     save_message_cache()
@@ -2930,10 +3031,12 @@ def clear_chat_cache(chat_id: int):
 
 def clear_all_caches():
     global message_cache_by_chat, photo_cache_by_chat, message_signatures_by_chat, message_baseline_by_chat
+    global forced_reparse_message_ids_by_chat
     with MESSAGE_CACHE_LOCK:
         message_cache_by_chat.clear()
         message_signatures_by_chat.clear()
         message_baseline_by_chat.clear()
+        forced_reparse_message_ids_by_chat.clear()
     photo_cache_by_chat.clear()
     for filename in [SEEN_MESSAGES_FILE, PHOTO_CACHE_FILE]:
         if os.path.exists(filename):
@@ -3163,10 +3266,6 @@ def get_media_bytes(
                 return _media_size_limit_marker(chat_id, url, media_type, len(data))
             detected_type = _sniff_rich_media_type(data, content_type) if media_type == "image" else ""
             if detected_type:
-                if detected_type == "image" and len(data) > MAX_TELEGRAM_PHOTO_BYTES:
-                    return _media_size_limit_marker(
-                        chat_id, url, detected_type, len(data), MAX_TELEGRAM_PHOTO_BYTES
-                    )
                 result = {
                     "url": url,
                     "bytes": data,
@@ -3189,10 +3288,6 @@ def get_media_bytes(
                     raise RuntimeError(
                         f"ответ не похож на изображение: content-type={content_type!r}, size={len(data)}"
                     )
-                if len(data) > MAX_TELEGRAM_PHOTO_BYTES:
-                    return _media_size_limit_marker(
-                        chat_id, url, "image", len(data), MAX_TELEGRAM_PHOTO_BYTES
-                    )
             media_hash = get_media_hash(data=data)
             return {
                 "url": url,
@@ -3205,6 +3300,21 @@ def get_media_bytes(
             if attempt < 3:
                 time.sleep(1.5)
     return None
+
+
+def _image_quality_rank(media: dict) -> tuple[int, int, int, int]:
+    """Rank MAX renditions by real pixel dimensions, then preserve the larger source."""
+    data = (media or {}).get("bytes")
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        return (0, 0, 0, 0)
+    width = height = 0
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(bytes(data))) as image:
+            width, height = image.size
+    except Exception:
+        pass
+    return (int(width) * int(height), int(width), int(height), len(data))
 
 def is_human_message(msg: dict) -> bool:
     """Принимает любой реальный тип сообщения MAX, включая сообщения без текста."""
@@ -4555,13 +4665,6 @@ def _download_document_to_memory(page, context, url: str, filename: str = "", ch
                     (content_type or "<none>")[:100], invalid_reason,
                 )
                 return None
-        if (
-            media_type == "image" and _looks_like_image(file_bytes, content_type)
-            and len(file_bytes) > MAX_TELEGRAM_PHOTO_BYTES
-        ):
-            return _media_size_limit_marker(
-                chat_id, url, "image", len(file_bytes), MAX_TELEGRAM_PHOTO_BYTES
-            )
         if media_type in {"voice", "audio", "video", "video_note", "animation"}:
             final_name = _media_filename(final_name, url, content_type, file_bytes, media_type)
         return {
@@ -7199,6 +7302,7 @@ def parse_max_group_media(
 
                 function getImageUrls(row, excludedBlock = null) {
                     const images = [];
+                    const imageCandidateGroups = [];
                     const seen = new Set();
                     function add(src) {
                         if (!src || typeof src !== "string") return;
@@ -7257,7 +7361,7 @@ def parse_max_group_media(
                         }
                         return {url:best, score:bestScore};
                     }
-                    function chooseImageUrl(img) {
+                    function chooseImageUrls(img) {
                         const ranked = [];
                         const addRanked = (value, score) => {
                             const url = validUrl(value);
@@ -7268,6 +7372,11 @@ def parse_max_group_media(
                         for (const attr of ["data-original", "data-original-src", "data-full-size", "data-full-src", "data-download-url", "data-file-url", "data-attachment-url", "data-content-url"]) {
                             addRanked(safeAttr(img, attr), 100000);
                         }
+                        for (let node = img.parentElement, depth = 1; node && node !== row && depth <= 4; node = node.parentElement, depth++) {
+                            for (const attr of ["data-original", "data-original-src", "data-full-size", "data-full-src", "data-download-url", "data-file-url", "data-attachment-url", "data-content-url", "data-photo-url", "data-image-url"]) {
+                                addRanked(safeAttr(node, attr), 39000 - depth);
+                            }
+                        }
                         const anchor = img.closest("a[href]");
                         if (anchor && !isExcludedMessageMedia(anchor, excludedBlock) && !isLinkPreviewMedia(anchor, row)) {
                             const href = safeAttr(anchor, "href");
@@ -7277,19 +7386,31 @@ def parse_max_group_media(
                             }
                         }
                         const responsive = [];
-                        const ownSrcset = srcsetChoice(safeAttr(img, "srcset") || safeAttr(img, "data-srcset"));
-                        if (ownSrcset.url) responsive.push(ownSrcset);
+                        const addSrcset = value => {
+                            for (const entry of String(value || "").split(",")) {
+                                const parts = entry.trim().split(/\s+/);
+                                const url = validUrl(parts[0]);
+                                if (!url) continue;
+                                const descriptor = String(parts[1] || "");
+                                const width = descriptor.match(/^(\d+(?:\.\d+)?)w$/i);
+                                const density = descriptor.match(/^(\d+(?:\.\d+)?)x$/i);
+                                const score = width ? Number(width[1]) : density ? Number(density[1]) * 1000 : 1;
+                                responsive.push({url, score});
+                            }
+                        };
+                        addSrcset(safeAttr(img, "srcset") || safeAttr(img, "data-srcset"));
                         const picture = img.closest("picture");
                         if (picture) {
                             for (const source of picture.querySelectorAll("source")) {
                                 if (isExcludedMessageMedia(source, excludedBlock) || isLinkPreviewMedia(source, row)) continue;
-                                const choice = srcsetChoice(safeAttr(source, "srcset") || safeAttr(source, "data-srcset"));
-                                if (choice.url) responsive.push(choice);
+                                addSrcset(safeAttr(source, "srcset") || safeAttr(source, "data-srcset"));
                             }
                         }
                         if (responsive.length) {
                             responsive.sort((a, b) => b.score - a.score);
-                            addRanked(responsive[0].url, 50000 + Math.max(0, responsive[0].score) * 10);
+                            responsive.forEach(item =>
+                                addRanked(item.url, 50000 + Math.max(0, item.score) * 10)
+                            );
                         }
                         for (const attr of ["data-photo-url", "data-image-url", "data-media-url", "data-src", "data-lazy-src", "data-photo", "data-image"]) {
                             addRanked(safeAttr(img, attr), 40000);
@@ -7297,7 +7418,13 @@ def parse_max_group_media(
                         addRanked(img.currentSrc, 30000);
                         addRanked(safeAttr(img, "src") || img.src, 20000);
                         ranked.sort((a, b) => b.score - a.score);
-                        return ranked.length ? ranked[0].url : "";
+                        const unique = [];
+                        const urls = new Set();
+                        for (const item of ranked) {
+                            if (!urls.has(item.url)) { urls.add(item.url); unique.push(item.url); }
+                            if (unique.length >= 8) break;
+                        }
+                        return unique;
                     }
                     try {
                         row.querySelectorAll("img").forEach(img => {
@@ -7310,8 +7437,12 @@ def parse_max_group_media(
                             // Treat each rendered image as one attachment. MAX can
                             // expose thumbnail, responsive and original URLs at once;
                             // sending all of them made one photo appear several times.
-                            const imageUrl = chooseImageUrl(img);
-                            if (imageUrl) add(imageUrl);
+                            const imageCandidates = chooseImageUrls(img);
+                            const imageUrl = imageCandidates[0] || "";
+                            if (imageUrl) {
+                                add(imageUrl);
+                                imageCandidateGroups.push(imageCandidates);
+                            }
                             // Если URL нет, только тогда требуем заметный размер.
                             const rect = img.getBoundingClientRect();
                             if (!imageUrl && (rect.width < 12 || rect.height < 12)) return;
@@ -7374,6 +7505,7 @@ def parse_max_group_media(
                             if (/\.(?:jpe?g|png|gif|webp|bmp)(?:[?#].*)?$/i.test(href) || /^blob:/i.test(href) || /(photo|image|media|attachment|picture|фото|изображ|картин)/i.test(meta)) add(href);
                         });
                     } catch(e) {}
+                    images.candidateGroups = imageCandidateGroups;
                     return images;
                 }
 
@@ -8234,6 +8366,7 @@ def parse_max_group_media(
                         // Media and special-card selectors are scoped to this message's bubble.
                         // The outer .item can also contain nested/replied cards and UI controls.
                         const images = getImageUrls(bubble, replyMediaBlock);
+                        const imageUrlCandidates = images.candidateGroups || [];
                         const emojiImageUrls = getEmojiImageUrls(bubble, replyMediaBlock);
                         const imageCandidateCount = getImageCandidateCount(bubble, replyMediaBlock);
                         let photoVisualHint = Array.from(bubble.querySelectorAll("img, picture source, canvas, [data-image-url], [data-photo-url], [data-media-url], [style*='background-image' i]"))
@@ -8488,6 +8621,7 @@ def parse_max_group_media(
                             date,
                             date_source: safeAttr(row,"data-max-parser-date-source") || "unresolved",
                             images,
+                            image_url_candidates: imageUrlCandidates,
                             emoji_image_urls: emojiImageUrls,
                             image_candidate_count: imageCandidateCount,
                             photo_visual_hint: photoVisualHint,
@@ -8678,7 +8812,7 @@ def parse_max_group_media(
                 baseline_messages = []
                 migrated_new = []
                 for candidate in all_messages:
-                    if _message_is_before_initial_boundary(candidate, migration_boundary):
+                    if _message_is_before_initial_boundary(candidate, migration_boundary, chat_id):
                         mark_message_seen(_message_cache_stub(candidate), chat_id=chat_id)
                         baseline_messages.append(candidate)
                     elif (
@@ -8686,25 +8820,46 @@ def parse_max_group_media(
                         and not is_new_message(_message_cache_stub(candidate), chat_id=chat_id)
                     ):
                         migrated_known += 1
+                    elif _is_forced_reparse_message(candidate, chat_id):
+                        migrated_new.append(candidate)
                     elif _is_yesterday_or_today(candidate):
                         migrated_new.append(candidate)
                     else:
                         mark_message_seen(_message_cache_stub(candidate), chat_id=chat_id)
                         baseline_messages.append(candidate)
-                if len(migrated_new) > MAX_INITIAL_MESSAGES_TO_DELIVER:
-                    capped_history = migrated_new[:-MAX_INITIAL_MESSAGES_TO_DELIVER]
+                forced_migrated = [
+                    candidate for candidate in migrated_new
+                    if _is_forced_reparse_message(candidate, chat_id)
+                ]
+                ordinary_migrated = [
+                    candidate for candidate in migrated_new
+                    if not _is_forced_reparse_message(candidate, chat_id)
+                ]
+                slots = max(0, MAX_INITIAL_MESSAGES_TO_DELIVER - len(forced_migrated))
+                capped_history = ordinary_migrated[:-slots] if slots and len(ordinary_migrated) > slots else (
+                    ordinary_migrated if slots == 0 else []
+                )
+                if capped_history:
                     for baseline_msg in capped_history:
                         mark_message_seen(_message_cache_stub(baseline_msg), chat_id=chat_id)
                     baseline_messages.extend(capped_history)
-                    migrated_new = _cap_initial_message_batch(migrated_new)
+                ordinary_migrated = ordinary_migrated[-slots:] if slots else []
+                kept_ids = {id(candidate) for candidate in [*ordinary_migrated, *forced_migrated]}
+                migrated_new = [candidate for candidate in all_messages if id(candidate) in kept_ids]
                 initial_candidates = migrated_new
                 baseline_state = _build_message_baseline(all_messages, initial_candidates)
                 baseline_state["high_water_id"] = max(cached_source_ids)
             elif has_legacy_cache:
                 # If old cache entries cannot be matched to the visible stable
                 # IDs, prefer a quiet baseline over risking a replay of history.
-                initial_candidates = []
-                baseline_messages = all_messages
+                initial_candidates = [
+                    candidate for candidate in all_messages
+                    if _is_forced_reparse_message(candidate, chat_id)
+                ]
+                baseline_messages = [
+                    candidate for candidate in all_messages
+                    if not _is_forced_reparse_message(candidate, chat_id)
+                ]
                 for baseline_msg in baseline_messages:
                     mark_message_seen(_message_cache_stub(baseline_msg), chat_id=chat_id)
                 baseline_state = _build_message_baseline(all_messages, initial_candidates)
@@ -8714,9 +8869,22 @@ def parse_max_group_media(
                 recent_candidates = [
                     candidate for candidate in all_messages
                     if _is_yesterday_or_today(candidate)
+                    or _is_forced_reparse_message(candidate, chat_id)
                 ]
-                initial_candidates = _cap_initial_message_batch(recent_candidates)
-                initial_candidate_ids = {id(candidate) for candidate in initial_candidates}
+                forced_candidates = [
+                    candidate for candidate in recent_candidates
+                    if _is_forced_reparse_message(candidate, chat_id)
+                ]
+                ordinary_candidates = [
+                    candidate for candidate in recent_candidates
+                    if not _is_forced_reparse_message(candidate, chat_id)
+                ]
+                initial_slots = max(0, MAX_INITIAL_MESSAGES_TO_DELIVER - len(forced_candidates))
+                ordinary_candidates = ordinary_candidates[-initial_slots:] if initial_slots else []
+                initial_candidate_ids = {id(candidate) for candidate in [*ordinary_candidates, *forced_candidates]}
+                initial_candidates = [
+                    candidate for candidate in all_messages if id(candidate) in initial_candidate_ids
+                ]
                 baseline_messages = [
                     candidate for candidate in all_messages
                     if id(candidate) not in initial_candidate_ids
@@ -8741,11 +8909,11 @@ def parse_max_group_media(
             history_marked = 0
             outside_catchup_window = 0
             for candidate in all_messages:
-                if _is_older_than_uncached_window(candidate):
+                if _is_older_than_uncached_window(candidate, chat_id=chat_id):
                     mark_message_seen(_message_cache_stub(candidate), chat_id=chat_id)
                     outside_catchup_window += 1
                     continue
-                if _message_is_before_initial_boundary(candidate, baseline_state):
+                if _message_is_before_initial_boundary(candidate, baseline_state, chat_id):
                     mark_message_seen(_message_cache_stub(candidate), chat_id=chat_id)
                     history_marked += 1
                     continue
@@ -8791,8 +8959,29 @@ def parse_max_group_media(
                 if msg.get("video_note_hint") or msg.get("voice_hint"):
                     return any(_media_satisfies_hint(m, msg) for m in media_files)
                 return any(m.get("type") in ("voice", "video_note", "video", "audio") for m in media_files)
-            image_urls = []
-            seen_image_urls = set()
+            emoji_image_urls = {str(u).strip() for u in (msg.get("emoji_image_urls") or []) if str(u).strip()}
+            image_candidate_groups = []
+            raw_image_groups = msg.get("image_url_candidates") or []
+            if isinstance(raw_image_groups, list):
+                for group in raw_image_groups:
+                    if isinstance(group, list):
+                        candidates = []
+                        for value in group:
+                            url = str(value or "").strip()
+                            if url and url not in candidates and url not in emoji_image_urls:
+                                candidates.append(url)
+                        if candidates:
+                            image_candidate_groups.append(candidates[:6])
+            if not image_candidate_groups:
+                image_candidate_groups = [[str(value).strip()] for value in (msg.get("images") or [])
+                                          if str(value or "").strip() not in emoji_image_urls]
+            else:
+                grouped_urls = {url for group in image_candidate_groups for url in group}
+                for value in msg.get("images") or []:
+                    url = str(value or "").strip()
+                    if url and url not in emoji_image_urls and url not in grouped_urls:
+                        image_candidate_groups.append([url])
+                        grouped_urls.add(url)
             rich_media_types = {"voice", "audio", "video", "video_note", "animation", "emoji"}
             rich_media_urls = {
                 str(a.get("url") or "").strip()
@@ -8808,32 +8997,36 @@ def parse_max_group_media(
                 for a in (msg.get("attachments") or [])
             )
             image_video_fallbacks = []
-            emoji_image_urls = {str(u).strip() for u in (msg.get("emoji_image_urls") or []) if str(u).strip()}
             # MAX emoji assets are inline glyphs, not standalone photo attachments.
             # Keep Unicode in the message text and omit assets whose glyph MAX hides.
-            for u in (msg.get("images", []) or []):
-                u=str(u or "").strip()
-                if not u or u in emoji_image_urls:
-                    continue
-                if u not in seen_image_urls:
-                    seen_image_urls.add(u); image_urls.append(u)
             # Повторно читаем живую карточку: именно captioned-photo часто получает
             # настоящий src только после того, как карточка попала в viewport.
-            for u in _refresh_card_image_urls(page, msg, chat_id=chat_id):
-                if u in emoji_image_urls:
+            # Добавляем его как альтернативу той же фотографии, а не как новую:
+            # иначе один снимок мог приходить несколько раз.
+            refreshed_image_urls = _refresh_card_image_urls(page, msg, chat_id=chat_id)
+            for index, value in enumerate(refreshed_image_urls):
+                url = str(value or "").strip()
+                if not url or url in emoji_image_urls:
                     continue
-                if u not in seen_image_urls:
-                    seen_image_urls.add(u); image_urls.append(u)
-            rich_url_overlaps = {u for u in image_urls if u in rich_media_urls}
-            image_urls = [u for u in image_urls if u not in rich_media_urls]
+                if index < len(image_candidate_groups):
+                    if url not in image_candidate_groups[index]:
+                        image_candidate_groups[index].insert(0, url)
+                elif not any(url in group for group in image_candidate_groups):
+                    image_candidate_groups.append([url])
+            rich_url_overlaps = {
+                url for group in image_candidate_groups for url in group if url in rich_media_urls
+            }
+            image_candidate_groups = [
+                [url for url in group if url not in rich_media_urls]
+                for group in image_candidate_groups
+            ]
+            image_candidate_groups = [group for group in image_candidate_groups if group]
+            image_urls = [group[0] for group in image_candidate_groups]
             try:
                 raw_candidate_count = max(0, int(msg.get("image_candidate_count") or 0))
             except Exception:
                 raw_candidate_count = 0
-            candidate_count = max(
-                len(image_urls),
-                max(0, raw_candidate_count - len(rich_url_overlaps)),
-            )
+            candidate_count = max(len(image_candidate_groups), max(0, raw_candidate_count - len(rich_url_overlaps)))
             photo_visual_hint = bool(msg.get("photo_visual_hint")) and not (
                 rich_media_hint and not image_urls
             )
@@ -8851,40 +9044,53 @@ def parse_max_group_media(
                 _warmup_captioned_photo_card(page, msg, chat_id=chat_id)
 
             non_image_urls = set()
-            for img_url in image_urls:
-                if img_url in emoji_image_urls:
-                    continue
-                media = get_media_bytes(
-                    img_url,
-                    media_type="image",
-                    chat_id=chat_id,
-                    context=context,
-                    page=page,
-                )
-                if media and media.get("oversized"):
-                    msg["_oversized_media"] = True
-                elif media and media.get("bytes"):
+            for candidate_group in image_candidate_groups:
+                best_image = None
+                best_image_rank = (0, 0, 0, 0)
+                for img_url in candidate_group[:6]:
+                    if img_url in emoji_image_urls:
+                        continue
+                    media = get_media_bytes(
+                        img_url,
+                        media_type="image",
+                        chat_id=chat_id,
+                        context=context,
+                        page=page,
+                    )
+                    if media and media.get("oversized"):
+                        msg["_oversized_media"] = True
+                        continue
+                    if not media or not media.get("bytes"):
+                        continue
                     detected_type = media.get("type")
                     if detected_type in {"video", "audio"}:
                         non_image_urls.add(img_url)
                         if detected_type == "video" and rich_video_hint:
-                            # This URL is MAX's preview, not the original attachment.
-                            # Keep it only as a marker; later extraction must try the
-                            # actual media element before deciding the video is missing.
                             image_video_fallbacks.append(media)
-                            continue
-                        if detected_type == "video" and msg.get("video_note_hint"):
-                            media["type"] = "video_note"
-                        elif detected_type == "audio" and msg.get("voice_hint"):
-                            media["type"] = "voice"
-                        media["filename"] = _media_filename(
-                            media.get("filename", ""),
-                            img_url,
-                            media.get("content_type", ""),
-                            media["bytes"],
-                            media["type"],
-                        )
-                    media_files.append(media)
+                        continue
+                    if detected_type != "image":
+                        continue
+                    rank = _image_quality_rank(media)
+                    if best_image is None or rank > best_image_rank:
+                        best_image = media
+                        best_image_rank = rank
+                if best_image:
+                    best_image["width"] = best_image_rank[1]
+                    best_image["height"] = best_image_rank[2]
+                    # Telegram's sendPhoto endpoint recompresses/downscales
+                    # large images. Preserve their source bytes with sendDocument.
+                    best_image["send_as_document"] = len(
+                        best_image.get("bytes") or b""
+                    ) > MAX_TELEGRAM_PHOTO_BYTES or max(
+                        best_image_rank[1], best_image_rank[2]
+                    ) > 1280
+                    media_files.append(best_image)
+                    debug_logger.info(
+                        "MAX_IMAGE_RENDITION_SELECTED chat_id=%s source_id=%s pixels=%sx%s bytes=%s candidates=%s",
+                        chat_id, msg.get("source_id") or msg.get("idx") or "?",
+                        best_image.get("width"), best_image.get("height"),
+                        len(best_image.get("bytes") or b""), len(candidate_group),
+                    )
             for doc in msg.get("documents", []):
                 doc_url = (doc.get("url") or "").strip()
                 if not doc_url:
@@ -9201,10 +9407,7 @@ def parse_max_group_media(
                 data = media.get("bytes")
                 if not isinstance(data, (bytes, bytearray)) or not data:
                     continue
-                media_limit = (
-                    MAX_TELEGRAM_PHOTO_BYTES
-                    if media.get("type") == "image" else MAX_MEDIA_DOWNLOAD_BYTES
-                )
+                media_limit = MAX_MEDIA_DOWNLOAD_BYTES
                 if len(data) > media_limit:
                     msg["_oversized_media"] = True
                     _media_size_limit_marker(
