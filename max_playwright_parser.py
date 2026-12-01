@@ -672,8 +672,10 @@ def _goto_max_with_retry(page, url: str, chat_id: int, stage: str, timeout: int 
             raise RuntimeError("MAX_WEB_UNAVAILABLE: MAX Web временно не отвечает; повтор будет в следующем цикле")
 
         # Waiting for the first response lets the SPA load its UI afterwards.
-        # A commit timeout is a network/host failure, so retry it only once.
-        effective_timeout = min(max(1000, int(timeout)), 15000)
+        # MAX Web can take longer than a short 15-second window to accept the
+        # connection, so give the initial response up to 30 seconds. Keep one
+        # bounded retry for transient network failures.
+        effective_timeout = min(max(1000, int(timeout)), 30000)
         attempt_limit = min(max(1, int(max_attempts)), 2)
         for attempt in range(1, attempt_limit + 1):
             try:
