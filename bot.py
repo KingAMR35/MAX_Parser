@@ -198,6 +198,10 @@ def _telegram_media_input(media: dict, post: dict, caption: str = ""):
     file_obj = _media_to_bytesio(media)
     parse_mode = "HTML" if caption else None
     if media.get("type") == "image":
+        if media.get("send_as_document"):
+            return types.InputMediaDocument(
+                file_obj, caption=caption or None, parse_mode=parse_mode
+            )
         return types.InputMediaPhoto(file_obj, caption=caption or None, parse_mode=parse_mode)
 
     details = _video_upload_details(media, post)
@@ -1457,11 +1461,18 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
         media.get("type") == "image" and media.get("send_as_document")
         for media in send_media
     )
-    album_media = [] if preserve_original_image else [
-        media for media in send_media
-        if media.get("type") == "image"
-        or (media.get("type") == "video" and _media_is_mp4_file(media))
-    ]
+    album_media = (
+        [
+            media for media in send_media
+            if media.get("type") == "image" and media.get("send_as_document")
+        ]
+        if preserve_original_image
+        else [
+            media for media in send_media
+            if media.get("type") == "image"
+            or (media.get("type") == "video" and _media_is_mp4_file(media))
+        ]
+    )
     album_sent_ids=set()
     if len(album_media)>=2:
         for start in range(0,len(album_media),10):

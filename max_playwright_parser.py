@@ -32,7 +32,6 @@ MAX_MESSAGES_TO_PARSE = 100
 MAX_INITIAL_MESSAGES_TO_DELIVER = 5
 MAX_UNCACHED_MESSAGE_AGE = timedelta(hours=36)
 MAX_MEDIA_DOWNLOAD_BYTES = 47 * 1024 * 1024
-MAX_TELEGRAM_PHOTO_BYTES = 9 * 1024 * 1024
 MEDIA_SPOOL_DIR = os.path.join(tempfile.gettempdir(), "max_parser_media")
 os.makedirs(MEDIA_SPOOL_DIR, exist_ok=True)
 MAX_TIMEZONE_ID = "Europe/Samara"
@@ -3493,6 +3492,41 @@ def _media_filename(filename: str, url: str, content_type: str, data: bytes, med
     """Keep downloaded voice/video files recognizable to Telegram's media endpoints."""
     name = _normalize_document_filename(filename, url, content_type)
     suffix = os.path.splitext(name)[1].lower()
+    if media_type == "image":
+        valid_image_suffixes = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif", ".svg"}
+        if suffix not in valid_image_suffixes:
+            mime_type = (content_type or "").split(";", 1)[0].strip().lower()
+            path_suffix = os.path.splitext(urlparse(url).path)[1].lower()
+            signature_suffix = ""
+            if data.startswith(b"\xff\xd8\xff"):
+                signature_suffix = ".jpg"
+            elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+                signature_suffix = ".png"
+            elif data.startswith((b"GIF87a", b"GIF89a")):
+                signature_suffix = ".gif"
+            elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+                signature_suffix = ".webp"
+            elif data.startswith(b"BM"):
+                signature_suffix = ".bmp"
+            elif data.lstrip().startswith(b"<svg") or (
+                data.lstrip().startswith(b"<?xml") and b"<svg" in data[:512].lower()
+            ):
+                signature_suffix = ".svg"
+            elif len(data) >= 12 and data[4:8] == b"ftyp" and b"avif" in data[8:32]:
+                signature_suffix = ".avif"
+            suffix_by_type = {
+                "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png",
+                "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp",
+                "image/avif": ".avif", "image/svg+xml": ".svg",
+            }
+            detected = signature_suffix or suffix_by_type.get(mime_type) or path_suffix
+            if detected not in valid_image_suffixes:
+                detected = ".jpg"
+            stem = os.path.splitext(name)[0]
+            if not stem or stem.casefold() in {"document", "file", "image", "photo"}:
+                stem = "photo"
+            name = stem + detected
+        return name[:240]
     valid_suffixes = {
         "voice": {".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav"},
         "audio": {".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav"},
@@ -6469,6 +6503,9 @@ def parse_max_group_media(
                 function getAuthor(row) {
                     // ВАЖНО: только реальные header/name-селекторы.
                     // Никаких широких [class*=name], которые могли принять текст сообщения за имя.
+                    // Ответ MAX содержит автора цитаты в той же карточке — пропускаем
+                    // все элементы имени, которые находятся внутри preview ответа.
+                    const replyPreview = getReplyMediaBlock(row);
                     const selectors = [
                         ".bubbleContent .header .name .text",
                         ".bubbleContent .header .name",
@@ -6478,14 +6515,15 @@ def parse_max_group_media(
                     ];
                     for (const selector of selectors) {
                         try {
-                            const element = row.querySelector(selector);
-                            if (!element) continue;
-                            let value = clean(element.textContent);
-                            value = value.replace(/^👤\s*/u, "").trim();
-                            if (!value) continue;
-                            if (/^(сегодня|вчера|today|yesterday)$/i.test(value)) continue;
-                            if (/\b\d{1,2}:\d{2}\b/.test(value)) continue;
-                            return value;
+                            for (const element of row.querySelectorAll(selector)) {
+                                if (isExcludedMessageMedia(element, replyPreview)) continue;
+                                let value = clean(element.textContent);
+                                value = value.replace(/^👤\s*/u, "").trim();
+                                if (!value) continue;
+                                if (/^(сегодня|вчера|today|yesterday)$/i.test(value)) continue;
+                                if (/\b\d{1,2}:\d{2}\b/.test(value)) continue;
+                                return value;
+                            }
                         } catch (e) {}
                     }
                     return "";
@@ -8973,7 +9011,7 @@ def parse_max_group_media(
                             if url and url not in candidates and url not in emoji_image_urls:
                                 candidates.append(url)
                         if candidates:
-                            image_candidate_groups.append(candidates[:6])
+                            image_candidate_groups.append(candidates[:8])
             if not image_candidate_groups:
                 image_candidate_groups = [[str(value).strip()] for value in (msg.get("images") or [])
                                           if str(value or "").strip() not in emoji_image_urls]
@@ -9049,7 +9087,7 @@ def parse_max_group_media(
             for candidate_group in image_candidate_groups:
                 best_image = None
                 best_image_rank = (0, 0, 0, 0)
-                for img_url in candidate_group[:6]:
+                for img_url in candidate_group[:8]:
                     if img_url in emoji_image_urls:
                         continue
                     media = get_media_bytes(
@@ -9079,16 +9117,19 @@ def parse_max_group_media(
                 if best_image:
                     best_image["width"] = best_image_rank[1]
                     best_image["height"] = best_image_rank[2]
-                    # Telegram's sendPhoto endpoint recompresses/downscales
-                    # large images. Preserve their source bytes with sendDocument.
-                    best_image["send_as_document"] = len(
-                        best_image.get("bytes") or b""
-                    ) > MAX_TELEGRAM_PHOTO_BYTES or max(
-                        best_image_rank[1], best_image_rank[2]
-                    ) > 1280
+                    best_image["filename"] = _media_filename(
+                        best_image.get("filename") or "",
+                        str(best_image.get("url") or ""),
+                        str(best_image.get("content_type") or ""),
+                        bytes(best_image.get("bytes") or b""),
+                        "image",
+                    )
+                    # Telegram recompresses uploads sentPhoto. Send the original
+                    # MAX image bytes as a document to keep the image unchanged.
+                    best_image["send_as_document"] = True
                     media_files.append(best_image)
                     debug_logger.info(
-                        "MAX_IMAGE_RENDITION_SELECTED chat_id=%s source_id=%s pixels=%sx%s bytes=%s candidates=%s",
+                        "MAX_IMAGE_RENDITION_SELECTED chat_id=%s source_id=%s pixels=%sx%s bytes=%s candidates=%s telegram_upload=document",
                         chat_id, msg.get("source_id") or msg.get("idx") or "?",
                         best_image.get("width"), best_image.get("height"),
                         len(best_image.get("bytes") or b""), len(candidate_group),
@@ -9360,6 +9401,15 @@ def parse_max_group_media(
             if any(isinstance(media, dict) and media.get("oversized") for media in media_files):
                 msg["_oversized_media"] = True
             for media in media_files:
+                if media.get("type") == "image" and not media.get("_sticker_fallback"):
+                    media["filename"] = _media_filename(
+                        media.get("filename") or "",
+                        str(media.get("url") or ""),
+                        str(media.get("content_type") or ""),
+                        bytes(media.get("bytes") or b""),
+                        "image",
+                    )
+                    media["send_as_document"] = True
                 if str(media.get("url") or "").strip() in emoji_image_urls:
                     debug_logger.info(
                         "MAX_EMOJI_MEDIA_SKIPPED chat_id=%s source_id=%s media_type=%s",
