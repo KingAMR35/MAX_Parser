@@ -47,6 +47,13 @@ forced_reparse_message_ids_by_chat = {}
 MESSAGE_CACHE_LOCK = threading.RLock()
 _MAX_HOME_NAVIGATION_LOCK = threading.Lock()
 _MAX_HOME_FAILURE_UNTIL = 0.0
+_MAX_HOME_FAILURE_COUNT = 0
+
+
+def is_max_home_circuit_open() -> bool:
+    """Whether the shared MAX homepage is still in its outage backoff window."""
+    with _MAX_HOME_NAVIGATION_LOCK:
+        return time.monotonic() < _MAX_HOME_FAILURE_UNTIL
 
 
 def _strip_browser_video_fallback(text: str) -> str:
@@ -648,7 +655,7 @@ def _is_logged_in(page) -> bool:
 
 def _goto_max_with_retry(page, url: str, chat_id: int, stage: str, timeout: int = 60000, max_attempts: int = 4):
     """Navigate on the initial response, then retry transient MAX network/timeouts."""
-    global _MAX_HOME_FAILURE_UNTIL
+    global _MAX_HOME_FAILURE_UNTIL, _MAX_HOME_FAILURE_COUNT
     retryable_errors = (
         "err_connection_closed",
         "err_connection_reset",
@@ -667,8 +674,16 @@ def _goto_max_with_retry(page, url: str, chat_id: int, stage: str, timeout: int 
     # Parallel chats used to hit the same MAX homepage at once. Serialize only
     # this shared navigation and pause sibling parsers briefly after an outage.
     with lock_context:
-        if is_home and time.monotonic() < _MAX_HOME_FAILURE_UNTIL:
-            raise RuntimeError("MAX_WEB_UNAVAILABLE: MAX Web временно не отвечает; повтор будет в следующем цикле")
+        now = time.monotonic()
+        if is_home and now < _MAX_HOME_FAILURE_UNTIL:
+            remaining = max(1, int(_MAX_HOME_FAILURE_UNTIL - now))
+            debug_logger.info(
+                "MAX_HOME_CIRCUIT_OPEN chat_id=%s retry_in_seconds=%s failures=%s",
+                chat_id, remaining, _MAX_HOME_FAILURE_COUNT,
+            )
+            raise RuntimeError(
+                "MAX_WEB_UNAVAILABLE: MAX Web временно недоступен; автоматическая повторная проверка запланирована"
+            )
 
         # Waiting for the first response lets the SPA load its UI afterwards.
         # MAX Web can take longer than a short 15-second window to accept the
@@ -681,6 +696,7 @@ def _goto_max_with_retry(page, url: str, chat_id: int, stage: str, timeout: int 
                 response = page.goto(url, timeout=effective_timeout, wait_until="commit")
                 if is_home:
                     _MAX_HOME_FAILURE_UNTIL = 0.0
+                    _MAX_HOME_FAILURE_COUNT = 0
                 return response
             except Exception as exc:
                 error_text = str(exc).lower()
@@ -698,7 +714,13 @@ def _goto_max_with_retry(page, url: str, chat_id: int, stage: str, timeout: int 
                         chat_id, stage, attempt, network_error,
                     )
                     if is_home and is_retryable:
-                        _MAX_HOME_FAILURE_UNTIL = time.monotonic() + 25.0
+                        _MAX_HOME_FAILURE_COUNT = min(_MAX_HOME_FAILURE_COUNT + 1, 4)
+                        cooldown_seconds = min(60 * (2 ** (_MAX_HOME_FAILURE_COUNT - 1)), 300)
+                        _MAX_HOME_FAILURE_UNTIL = time.monotonic() + cooldown_seconds
+                        debug_logger.warning(
+                            "MAX_HOME_CIRCUIT_OPENED chat_id=%s retry_in_seconds=%s failures=%s",
+                            chat_id, cooldown_seconds, _MAX_HOME_FAILURE_COUNT,
+                        )
                         raise RuntimeError(
                             f"MAX_WEB_UNAVAILABLE: {type(exc).__name__}: {log_preview(exc, 240)}"
                         ) from exc

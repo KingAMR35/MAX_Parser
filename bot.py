@@ -2829,7 +2829,11 @@ def background_parser():
                         any_chat_succeeded = bool(future.result()) or any_chat_succeeded
                     except Exception as error:
                         _notify_admin_chat_error(chat, error, stage="фоновый разбор")
-                if any_chat_succeeded:
+                # Only clear the shared outage notice after MAX itself has
+                # answered successfully. A single chat succeeding while other
+                # parsers are still hitting the open circuit must not re-enable
+                # the same alert on every 30-second cycle.
+                if any_chat_succeeded and not is_max_home_circuit_open():
                     _clear_admin_chat_error_notice(0)
             elapsed = time.monotonic() - cycle_started
             wait_seconds = max(0, PARSER_CYCLE_INTERVAL_SECONDS - elapsed)
