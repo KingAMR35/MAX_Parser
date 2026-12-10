@@ -2276,6 +2276,14 @@ def _clear_admin_chat_error_notice(chat_id):
         )
 
 
+def _is_valid_admin_error_token(error_token):
+    # MAX Web outage alerts use one shared token so they can be acknowledged
+    # across chats. Keep accepting it for buttons already sent to admins.
+    return error_token == "MAX_WEB_UNAVAILABLE" or bool(
+        re.fullmatch(r"[0-9a-f]{24}", str(error_token or ""))
+    )
+
+
 def _notify_admin_chat_error(chat, error, stage="обработка"):
     """Notify the primary admin once per distinct error until it is cleared or acknowledged."""
     try:
@@ -13092,7 +13100,7 @@ def callback_handler(call):
             try:
                 _, chat_id_text, error_token = call.data.split(":", 2)
                 chat_id = int(chat_id_text)
-                if not re.fullmatch(r"[0-9a-f]{24}", error_token):
+                if not _is_valid_admin_error_token(error_token):
                     raise ValueError("invalid error token")
                 acknowledge_admin_error(0, error_token, call.from_user.id)
             except Exception as error:
