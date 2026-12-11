@@ -199,8 +199,12 @@ def _telegram_media_input(media: dict, post: dict, caption: str = ""):
     parse_mode = "HTML" if caption else None
     if media.get("type") == "image":
         if media.get("send_as_document"):
+            file_obj.name = _telegram_original_image_filename(media)
             return types.InputMediaDocument(
-                file_obj, caption=caption or None, parse_mode=parse_mode
+                file_obj, caption=caption or None, parse_mode=parse_mode,
+                # MAX commonly supplies WebP images. Use a neutral upload name
+                # below so Telegram clients do not display the document as a sticker.
+                disable_content_type_detection=True,
             )
         return types.InputMediaPhoto(file_obj, caption=caption or None, parse_mode=parse_mode)
 
@@ -426,6 +430,27 @@ def _media_to_bytesio(media: dict) -> io.IOBase:
         file_obj.name = filename
     file_obj.seek(0)
     return file_obj
+
+
+def _telegram_original_image_filename(media: dict) -> str:
+    """Use a neutral name for original WebP documents so clients don't show stickers."""
+    filename = str(media.get("filename") or "photo")
+    stem, suffix = os.path.splitext(filename)
+    data = media.get("bytes")
+    header = bytes(data[:12]) if isinstance(data, (bytes, bytearray)) else b""
+    temp_path = str(media.get("temp_path") or "")
+    if not header and temp_path and os.path.isfile(temp_path):
+        try:
+            with open(temp_path, "rb") as source:
+                header = source.read(12)
+        except OSError:
+            pass
+    is_webp = suffix.lower() == ".webp" or (
+        len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+    )
+    if is_webp:
+        return f"{stem or 'photo'}_original.bin"
+    return filename or "photo_original.bin"
 
 def _media_already_sent(media: dict, chat_id: int) -> bool:
     data = media.get("bytes")
@@ -1528,6 +1553,14 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
         media_type=media.get("type")
         obj=_media_to_bytesio(media)
         filename=media.get("filename") or "document.bin"
+        if (media_type == "image" and media.get("send_as_document")) or media_type == "sticker":
+            filename = _telegram_original_image_filename(media)
+            obj.name = filename
+            debug_logger.info(
+                "TELEGRAM_IMAGE_DOCUMENT_UPLOAD chat_id=%s source_id=%s media_type=%s filename=%s bytes=%s",
+                chat_id, post.get("source_id") or post.get("idx") or "?", media_type, filename,
+                media.get("size_bytes") or len(media.get("bytes") or b""),
+            )
         try:
             if media_type=="image":
                 if media.get("send_as_document"):
@@ -1535,11 +1568,15 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
                         _telegram_call(
                             bot.send_document, destination_chat_id, obj,
                             caption=msg_text, parse_mode="HTML",
+                            visible_file_name=filename,
+                            disable_content_type_detection=True,
                         )
                         caption_pending=False
                     else:
                         _telegram_call(
                             bot.send_document, destination_chat_id, obj,
+                            visible_file_name=filename,
+                            disable_content_type_detection=True,
                         )
                 elif caption_pending and len(msg_text)<=1024:
                     _telegram_call(bot.send_photo,destination_chat_id,obj,caption=msg_text,parse_mode="HTML")
@@ -1627,7 +1664,14 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
             elif media_type=="animation":
                 _telegram_call(bot.send_animation,destination_chat_id,obj)
             elif media_type=="sticker":
-                _telegram_call(bot.send_photo,destination_chat_id,obj)
+                document_options = {
+                    "visible_file_name": filename,
+                    "disable_content_type_detection": True,
+                }
+                if caption_pending and len(msg_text) <= 1024:
+                    document_options.update(caption=msg_text, parse_mode="HTML")
+                    caption_pending = False
+                _telegram_call(bot.send_document, destination_chat_id, obj, **document_options)
             else:
                 if caption_pending and len(msg_text)<=1024:
                     _telegram_call(bot.send_document,destination_chat_id,obj,caption=msg_text,visible_file_name=filename)
@@ -1642,6 +1686,8 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
                 try:
                     obj.seek(0)
                     document_options = {"visible_file_name": filename}
+                    if media_type in {"image", "sticker"}:
+                        document_options["disable_content_type_detection"] = True
                     if media_type == "image" and caption_pending and len(msg_text) <= 1024:
                         document_options.update(caption=msg_text, parse_mode="HTML")
                     _telegram_call(bot.send_document, destination_chat_id, obj, **document_options)
