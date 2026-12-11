@@ -8431,27 +8431,40 @@ def parse_max_group_media(
                         const imageUrlCandidates = images.candidateGroups || [];
                         const emojiImageUrls = getEmojiImageUrls(bubble, replyMediaBlock);
                         const imageCandidateCount = getImageCandidateCount(bubble, replyMediaBlock);
-                        let photoVisualHint = Array.from(bubble.querySelectorAll("img, picture source, canvas, [data-image-url], [data-photo-url], [data-media-url], [style*='background-image' i]"))
-                            .some(el => !isExcludedMessageMedia(el, replyMediaBlock) && !isLinkPreviewMedia(el, bubble));
-                        if (!photoVisualHint) {
-                            try {
-                                const visualNodes = bubble.querySelectorAll("div,span,a,button,figure");
-                                for (const el of visualNodes) {
-                                    if (isExcludedMessageMedia(el, replyMediaBlock) || isLinkPreviewMedia(el, bubble)) continue;
-                                    const meta = `${safeAttr(el,"class")} ${safeAttr(el,"data-testid")} ${safeAttr(el,"aria-label")} ${safeAttr(el,"alt")} ${safeAttr(el,"title")}`;
-                                    if (/avatar|userpic|profile|favicon|emoji|animated.?emoji|эмодзи|sticker|стикер/i.test(meta)) continue;
-                                    const rect = el.getBoundingClientRect();
-                                    const bg = getComputedStyle(el).backgroundImage || "";
-                                    if (rect.width >= 100 && rect.height >= 80 && /^url\(/i.test(bg) && /(photo|image|media|picture|attachment|gallery|фото|изображ|картин)/i.test(meta)) {
-                                        photoVisualHint = true;
-                                        break;
-                                    }
-                                    if (rect.width >= 120 && rect.height >= 90 && /^url\(/i.test(bg)) { photoVisualHint = true; break; }
-                                }
-                            } catch(e) {}
-                        }
                         const richAttachments = getRichAttachments(bubble, replyMediaBlock);
-                        const stickerHint = Boolean(bubble.querySelector("[class*='sticker' i],[data-testid*='sticker' i],[aria-label*='sticker' i],[aria-label*='стикер' i],[data-sticker]"));
+                        // Infer photo/sticker from the actual visual node, not from
+                        // any descendant in the bubble: MAX can keep sticker UI or
+                        // reactions beside a regular photo and the old broad query
+                        // then treated every image in that message as a sticker.
+                        const visualSelector = "img,video,canvas,svg,[data-sticker],[data-testid*='sticker' i],[aria-label*='sticker' i],[aria-label*='стикер' i],[data-image-url],[data-photo-url],[data-media-url],[style*='background-image' i]";
+                        const visualInfo = root => {
+                            let visual = root;
+                            if (!visual.matches("img,video,canvas,svg") && !visual.matches("[style*='background-image' i],[data-sticker],[data-image-url],[data-photo-url],[data-media-url]")) {
+                                visual = visual.querySelector("img,video,canvas,svg");
+                            }
+                            if (!visual || isExcludedMessageMedia(visual, replyMediaBlock) || isLinkPreviewMedia(visual, bubble)) return null;
+                            const rect = visual.getBoundingClientRect();
+                            if (rect.width < 24 || rect.height < 24) return null;
+                            let meta = "";
+                            for (let node = visual, depth = 0; node && node !== bubble && depth < 5 && bubble.contains(node); depth++, node = node.parentElement) {
+                                meta += ` ${safeAttr(node,"class")} ${safeAttr(node,"data-testid")} ${safeAttr(node,"aria-label")} ${safeAttr(node,"alt")} ${safeAttr(node,"title")} ${safeAttr(node,"data-type")}`;
+                            }
+                            const explicitPhoto = /photo|picture|gallery|фото|изображ|картин/i.test(meta);
+                            const excludedVisual = /avatar|userpic|profile|favicon|emoji|animated.?emoji|эмодзи|emoticon|smiley/i.test(meta);
+                            const sticker = /sticker|стикер/i.test(meta) && !explicitPhoto && !excludedVisual;
+                            const visualTag = String(visual.tagName || "").toLowerCase();
+                            const imageLike = /^(img|canvas|svg)$/.test(visualTag) ||
+                                root.matches("[data-image-url],[data-photo-url],[data-media-url],[style*='background-image' i]");
+                            const photo = !excludedVisual && !sticker &&
+                                (explicitPhoto || (imageLike && !/video|voice|audio|круж|голос/i.test(meta)));
+                            return {photo, sticker};
+                        };
+                        const visualNodes = Array.from(bubble.querySelectorAll(visualSelector));
+                        const visualTypes = visualNodes.map(visualInfo).filter(Boolean);
+                        const photoVisualHint = visualTypes.some(item => item.photo);
+                        // This hint is message-level, so only classify the message
+                        // as a sticker when it has no ordinary photo visual to preserve.
+                        const stickerHint = !photoVisualHint && visualTypes.some(item => item.sticker);
                         const mediaMeta = (()=>{ try { return Array.from(bubble.querySelectorAll("video,audio,source,button,[role='button'],[aria-label],[data-testid]")).map(el=>`${safeAttr(el,'class')} ${safeAttr(el,'data-testid')} ${safeAttr(el,'aria-label')} ${safeAttr(el,'title')} ${safeAttr(el,'data-type')} ${el.tagName||''}`).join(' ').toLowerCase(); } catch(e) { return ''; } })();
                         const deepMediaMeta = (()=>{ try { return Array.from(bubble.querySelectorAll("*")).map(el=>`${safeAttr(el,'class')} ${safeAttr(el,'data-testid')} ${safeAttr(el,'aria-label')} ${safeAttr(el,'title')} ${safeAttr(el,'data-type')}`).join(' ').toLowerCase(); } catch(e) { return ''; } })();
                         const callLike = /звонок|вызов|call|calling|ringing|incoming call|outgoing call/.test(`${fullRowText} ${mediaMeta}`.toLowerCase());
