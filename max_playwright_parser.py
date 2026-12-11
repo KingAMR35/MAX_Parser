@@ -9159,12 +9159,9 @@ def parse_max_group_media(
                         bytes(best_image.get("bytes") or b""),
                         "image",
                     )
-                    # Preserve the exact MAX image bytes. Telegram's photo upload
-                    # creates its own photo renditions and visibly reduces quality.
-                    best_image["send_as_document"] = True
                     media_files.append(best_image)
                     debug_logger.info(
-                        "MAX_IMAGE_RENDITION_SELECTED chat_id=%s source_id=%s pixels=%sx%s bytes=%s candidates=%s telegram_upload=document_original",
+                        "MAX_IMAGE_RENDITION_SELECTED chat_id=%s source_id=%s pixels=%sx%s bytes=%s candidates=%s telegram_upload=photo",
                         chat_id, msg.get("source_id") or msg.get("idx") or "?",
                         best_image.get("width"), best_image.get("height"),
                         len(best_image.get("bytes") or b""), len(candidate_group),
@@ -9444,7 +9441,6 @@ def parse_max_group_media(
                         bytes(media.get("bytes") or b""),
                         "image",
                     )
-                    media["send_as_document"] = True
                 if str(media.get("url") or "").strip() in emoji_image_urls:
                     debug_logger.info(
                         "MAX_EMOJI_MEDIA_SKIPPED chat_id=%s source_id=%s media_type=%s",

@@ -194,20 +194,13 @@ def _normalize_inline_video_media(media: dict, post: dict) -> bool:
 
 
 def _telegram_media_input(media: dict, post: dict, caption: str = ""):
-    """Build a photo/video album item while keeping the original uploaded bytes."""
-    file_obj = _media_to_bytesio(media)
+    """Build an album item, normalizing WebP images for Telegram photo messages."""
     parse_mode = "HTML" if caption else None
-    if media.get("type") == "image":
-        if media.get("send_as_document"):
-            file_obj.name = _telegram_original_image_filename(media)
-            return types.InputMediaDocument(
-                file_obj, caption=caption or None, parse_mode=parse_mode,
-                # MAX commonly supplies WebP images. Use a neutral upload name
-                # below so Telegram clients do not display the document as a sticker.
-                disable_content_type_detection=True,
-            )
+    if media.get("type") in {"image", "sticker"}:
+        file_obj = _telegram_photo_upload(media)
         return types.InputMediaPhoto(file_obj, caption=caption or None, parse_mode=parse_mode)
 
+    file_obj = _media_to_bytesio(media)
     details = _video_upload_details(media, post)
     thumbnail = details.pop("thumbnail", None)
     if thumbnail:
@@ -432,8 +425,9 @@ def _media_to_bytesio(media: dict) -> io.IOBase:
     return file_obj
 
 
-def _telegram_original_image_filename(media: dict) -> str:
-    """Use a neutral name for original WebP documents so clients don't show stickers."""
+def _telegram_photo_upload(media: dict) -> io.IOBase:
+    """Prepare MAX images for Telegram's photo API; decode WebP to lossless PNG."""
+    source_stream = _media_to_bytesio(media)
     filename = str(media.get("filename") or "photo")
     stem, suffix = os.path.splitext(filename)
     data = media.get("bytes")
@@ -441,16 +435,43 @@ def _telegram_original_image_filename(media: dict) -> str:
     temp_path = str(media.get("temp_path") or "")
     if not header and temp_path and os.path.isfile(temp_path):
         try:
-            with open(temp_path, "rb") as source:
-                header = source.read(12)
+            with open(temp_path, "rb") as source_file:
+                header = source_file.read(12)
         except OSError:
             pass
     is_webp = suffix.lower() == ".webp" or (
         len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
     )
-    if is_webp:
-        return f"{stem or 'photo'}_original.bin"
-    return filename or "photo_original.bin"
+    if not is_webp:
+        return source_stream
+
+    raw = bytes(data) if isinstance(data, (bytes, bytearray)) else b""
+    if not raw and temp_path and os.path.isfile(temp_path):
+        try:
+            with open(temp_path, "rb") as image_file:
+                raw = image_file.read()
+        except OSError:
+            raw = b""
+    if not raw:
+        source_stream.seek(0)
+        raw = source_stream.read()
+    try:
+        from PIL import Image
+        output = io.BytesIO()
+        with Image.open(io.BytesIO(raw)) as image:
+            image.seek(0)
+            image.convert("RGBA" if "A" in image.getbands() else "RGB").save(
+                output, format="PNG", optimize=True
+            )
+        output.name = f"{stem or 'photo'}.png"
+        output.seek(0)
+        return output
+    except Exception as exc:
+        debug_logger.warning(
+            "TELEGRAM_WEBP_PHOTO_CONVERSION_FAILED filename=%s error=%s",
+            filename, log_preview(exc, 180),
+        )
+        raise RuntimeError(f"Не удалось преобразовать MAX WebP в Telegram-фото: {exc}") from exc
 
 def _media_already_sent(media: dict, chat_id: int) -> bool:
     data = media.get("bytes")
@@ -1411,7 +1432,7 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
         caption=f'Геопозиция: <a href="{escape_html(url)}">ссылка на геопозицию</a>'
         map_media=next((m for m in send_media if m.get("type")=="image"),None)
         if map_media:
-            obj=_media_to_bytesio(map_media)
+            obj=_telegram_photo_upload(map_media)
             try:
                 _telegram_call(bot.send_photo,destination_chat_id,obj,caption=caption,parse_mode="HTML")
             except Exception as exc:
@@ -1446,7 +1467,7 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
         )
         poll_image = next((media for media in send_media if media.get("type") == "image"), None)
         if poll_image:
-            image_file = _media_to_bytesio(poll_image)
+            image_file = _telegram_photo_upload(poll_image)
             if len(poll_text) <= 1024:
                 _telegram_call(bot.send_photo, destination_chat_id, image_file, caption=poll_text, parse_mode="HTML")
             else:
@@ -1482,19 +1503,10 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
     has_voice_or_circle=any(m.get("type") in ("voice","video_note") for m in send_media)
     caption_pending=bool(actual_text) and not special_sent and not has_voice_or_circle
 
-    preserve_original_image = any(
-        media.get("type") == "image" and media.get("send_as_document")
-        for media in send_media
-    )
     album_media = (
         [
             media for media in send_media
-            if media.get("type") == "image" and media.get("send_as_document")
-        ]
-        if preserve_original_image
-        else [
-            media for media in send_media
-            if media.get("type") == "image"
+            if media.get("type") in {"image", "sticker"}
             or (media.get("type") == "video" and _media_is_mp4_file(media))
         ]
     )
@@ -1551,34 +1563,17 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
 
     for media in send_media:
         media_type=media.get("type")
-        obj=_media_to_bytesio(media)
-        filename=media.get("filename") or "document.bin"
-        if (media_type == "image" and media.get("send_as_document")) or media_type == "sticker":
-            filename = _telegram_original_image_filename(media)
-            obj.name = filename
+        obj = _telegram_photo_upload(media) if media_type in {"image", "sticker"} else _media_to_bytesio(media)
+        filename = str(getattr(obj, "name", None) or media.get("filename") or "document.bin")
+        if media_type in {"image", "sticker"}:
             debug_logger.info(
-                "TELEGRAM_IMAGE_DOCUMENT_UPLOAD chat_id=%s source_id=%s media_type=%s filename=%s bytes=%s",
+                "TELEGRAM_IMAGE_PHOTO_UPLOAD chat_id=%s source_id=%s media_type=%s filename=%s bytes=%s",
                 chat_id, post.get("source_id") or post.get("idx") or "?", media_type, filename,
-                media.get("size_bytes") or len(media.get("bytes") or b""),
+                len(media.get("bytes") or b""),
             )
         try:
             if media_type=="image":
-                if media.get("send_as_document"):
-                    if caption_pending and len(msg_text)<=1024:
-                        _telegram_call(
-                            bot.send_document, destination_chat_id, obj,
-                            caption=msg_text, parse_mode="HTML",
-                            visible_file_name=filename,
-                            disable_content_type_detection=True,
-                        )
-                        caption_pending=False
-                    else:
-                        _telegram_call(
-                            bot.send_document, destination_chat_id, obj,
-                            visible_file_name=filename,
-                            disable_content_type_detection=True,
-                        )
-                elif caption_pending and len(msg_text)<=1024:
+                if caption_pending and len(msg_text)<=1024:
                     _telegram_call(bot.send_photo,destination_chat_id,obj,caption=msg_text,parse_mode="HTML")
                     caption_pending=False
                 else:
@@ -1664,14 +1659,11 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
             elif media_type=="animation":
                 _telegram_call(bot.send_animation,destination_chat_id,obj)
             elif media_type=="sticker":
-                document_options = {
-                    "visible_file_name": filename,
-                    "disable_content_type_detection": True,
-                }
                 if caption_pending and len(msg_text) <= 1024:
-                    document_options.update(caption=msg_text, parse_mode="HTML")
+                    _telegram_call(bot.send_photo, destination_chat_id, obj, caption=msg_text, parse_mode="HTML")
                     caption_pending = False
-                _telegram_call(bot.send_document, destination_chat_id, obj, **document_options)
+                else:
+                    _telegram_call(bot.send_photo, destination_chat_id, obj)
             else:
                 if caption_pending and len(msg_text)<=1024:
                     _telegram_call(bot.send_document,destination_chat_id,obj,caption=msg_text,visible_file_name=filename)
@@ -1688,10 +1680,10 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
                     document_options = {"visible_file_name": filename}
                     if media_type in {"image", "sticker"}:
                         document_options["disable_content_type_detection"] = True
-                    if media_type == "image" and caption_pending and len(msg_text) <= 1024:
+                    if media_type in {"image", "sticker"} and caption_pending and len(msg_text) <= 1024:
                         document_options.update(caption=msg_text, parse_mode="HTML")
                     _telegram_call(bot.send_document, destination_chat_id, obj, **document_options)
-                    if media_type == "image" and caption_pending and len(msg_text) <= 1024:
+                    if media_type in {"image", "sticker"} and caption_pending and len(msg_text) <= 1024:
                         caption_pending = False
                 except Exception as fallback_error:
                     raise RuntimeError(
