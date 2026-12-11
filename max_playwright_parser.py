@@ -4482,15 +4482,9 @@ def _strict_message_card_locator(page, msg: dict):
                 return loc
         except Exception:
             pass
-    source_id = str(msg.get("source_id") or "").strip()
-    if source_id and bool(msg.get("source_id_is_index")):
-        safe = source_id.replace("\\", "\\\\").replace('"', '\\"')
-        loc = page.locator(f'.item[data-index="{safe}"]').first
-        try:
-            if loc.count() > 0:
-                return loc
-        except Exception:
-            pass
+    # Never fall back to a positional index here. MAX virtualizes and recycles
+    # message rows; after scrolling, the same index can refer to another post.
+    # An unconfirmed card means we must skip its media, not guess.
     return page.locator('[data-max-parser-message-id="__max_parser_not_found__"]').first
 
 
@@ -5083,147 +5077,6 @@ def _refresh_card_image_urls(page, msg: dict, chat_id: int = 0) -> list[str]:
     except Exception as exc:
         print(f"[{chat_id}] ℹ️ Не удалось повторно получить URL фото из карточки: {exc}")
     return out
-
-
-def _open_photo_viewer_candidate_urls(
-    page, msg: dict, target_url: str, width: int, height: int, chat_id: int = 0
-) -> list[str]:
-    """Open one exact MAX photo and collect any better URL exposed by its viewer."""
-    clicked = False
-    download_url = ""
-    try:
-        card = _strict_message_card_locator(page, msg)
-        if card.count() == 0:
-            return []
-        card.scroll_into_view_if_needed(timeout=1200)
-        matches = card.locator("img").evaluate_all(
-            r"""(images, target) => {
-                const normalize=value=>{try{return new URL(String(value||''),location.href).href;}catch(e){return String(value||'');}};
-                const attrs=['src','data-src','data-lazy-src','data-original','data-original-src','data-full-size','data-full-src','data-download-url','data-file-url','data-attachment-url','data-content-url','data-photo-url','data-image-url'];
-                return images.map((img,index)=>{
-                    const urls=[];
-                    const add=value=>{const url=normalize(value);if(url&&!urls.includes(url))urls.push(url);};
-                    add(img.currentSrc);add(img.getAttribute('src'));
-                    for(const attr of attrs)add(img.getAttribute(attr));
-                    for(let node=img.parentElement,depth=0;node&&depth<3;node=node.parentElement,depth++){
-                        for(const attr of ['data-original','data-original-src','data-full-size','data-full-src','data-download-url','data-file-url','data-attachment-url','data-content-url','data-photo-url','data-image-url'])add(node.getAttribute?.(attr));
-                    }
-                    add(img.closest('a[href]')?.getAttribute('href'));
-                    const srcset=img.getAttribute('srcset')||img.getAttribute('data-srcset')||'';
-                    for(const entry of srcset.split(','))add(entry.trim().split(/\s+/)[0]);
-                    return {index, urls, matched:urls.includes(normalize(target))};
-                });
-            }""",
-            target_url,
-        )
-        match = next((item for item in matches if item.get("matched")), None)
-        if not match:
-            return []
-
-        before = page.evaluate(
-            "() => performance.getEntriesByType('resource').map(item=>item.name).slice(-200)"
-        )
-        image = card.locator("img").nth(int(match["index"]))
-        image.scroll_into_view_if_needed(timeout=800)
-        image.click(timeout=1300, force=True)
-        clicked = True
-        page.wait_for_timeout(450)
-        try:
-            download_controls = page.locator("button,[role='button'],a[download]").evaluate_all(
-                r"""els=>els.map((el,index)=>{
-                    const rect=el.getBoundingClientRect(),style=getComputedStyle(el);
-                    const label=[el.getAttribute('aria-label')||'',el.getAttribute('title')||'',el.innerText||el.textContent||''].join(' ').replace(/\s+/g,' ').trim();
-                    let inViewer=false,node=el;
-                    for(let depth=0;node&&depth<10;depth++,node=node.parentElement){
-                        const meta=[node.className||'',node.id||'',node.getAttribute?.('role')||''].join(' ').toLowerCase();
-                        if(/dialog|viewer|lightbox|gallery|media.?preview|photo.?preview|image.?preview/.test(meta)||getComputedStyle(node).position==='fixed')inViewer=true;
-                    }
-                    return {index,label,visible:Boolean(rect.width&&rect.height&&style.display!=='none'&&style.visibility!=='hidden'),inViewer};
-                }).filter(item=>item.visible&&item.inViewer&&/^(?:download|save|скачать|сохранить)(?:\b|\s|$)/i.test(item.label)).slice(0,3)"""
-            )
-            controls = page.locator("button,[role='button'],a[download]")
-            for control in download_controls or []:
-                try:
-                    with page.expect_download(timeout=1600) as download_info:
-                        controls.nth(int(control["index"])).click(timeout=900, force=True)
-                    download = download_info.value
-                    download_url = str(getattr(download, "url", "") or "").strip()
-                    if download_url:
-                        break
-                except Exception:
-                    continue
-        except Exception:
-            pass
-        state = page.evaluate(
-            r"""({domId, before, minWidth, minHeight}) => {
-                const card=Array.from(document.querySelectorAll('[data-max-parser-message-id]'))
-                    .find(node=>node.getAttribute('data-max-parser-message-id')===domId);
-                const old=new Set(before||[]), found=[], seen=new Set();
-                const add=(url,score=0)=>{
-                    url=String(url||'').trim();
-                    if(!/^(https?:|blob:)/i.test(url)||seen.has(url))return;
-                    seen.add(url);found.push({url,score});
-                };
-                const getUrls=img=>{
-                    const urls=[];
-                    const push=value=>{if(value&&!urls.includes(value))urls.push(value);};
-                    push(img.currentSrc);push(img.getAttribute('src'));
-                    for(const attr of ['data-original','data-original-src','data-full-size','data-full-src','data-download-url','data-file-url','data-attachment-url','data-content-url','data-photo-url','data-image-url','data-media-url','data-src','data-lazy-src'])push(img.getAttribute(attr));
-                    for(let node=img.parentElement,depth=0;node&&depth<3;node=node.parentElement,depth++){
-                        for(const attr of ['data-original','data-original-src','data-full-size','data-full-src','data-download-url','data-file-url','data-attachment-url','data-content-url','data-photo-url','data-image-url'])push(node.getAttribute?.(attr));
-                    }
-                    push(img.closest('a[href]')?.getAttribute('href'));
-                    for(const entry of String(img.getAttribute('srcset')||img.getAttribute('data-srcset')||'').split(','))push(entry.trim().split(/\s+/)[0]);
-                    return urls;
-                };
-                for(const img of document.querySelectorAll('img')){
-                    const rect=img.getBoundingClientRect(), style=getComputedStyle(img);
-                    if(!rect.width||!rect.height||style.display==='none'||style.visibility==='hidden')continue;
-                    const nw=img.naturalWidth||0, nh=img.naturalHeight||0;
-                    let overlay=false, node=img;
-                    for(let depth=0;node&&depth<10;depth++,node=node.parentElement){
-                        const meta=[node.className||'',node.id||'',node.getAttribute?.('role')||'',node.getAttribute?.('aria-label')||''].join(' ').toLowerCase();
-                        if(/dialog|viewer|lightbox|gallery|media.?preview|photo.?preview|image.?preview/.test(meta)||getComputedStyle(node).position==='fixed')overlay=true;
-                    }
-                    const belongs=Boolean(card&&card.contains(img));
-                    const larger=nw>=Math.max(800,minWidth*1.15)&&nh>=Math.max(800,minHeight*1.15);
-                    if(overlay||larger||(!belongs&&nw*nh>=Math.max(500000,minWidth*minHeight*1.4))){
-                        const score=Math.max(nw*nh,Math.round(rect.width*rect.height));
-                        for(const url of getUrls(img))add(url,score+(overlay?Math.max(1000,Math.round(score*0.25)):0));
-                    }
-                }
-                for(const item of performance.getEntriesByType('resource')){
-                    if(old.has(item.name))continue;
-                    const name=String(item.name||'');
-                    if(item.initiatorType==='img'||/\.(?:jpe?g|png|webp|avif|bmp)(?:[?#]|$)/i.test(name))add(name,100);
-                }
-                found.sort((a,b)=>b.score-a.score);
-                return found.slice(0,12).map(item=>item.url);
-            }""",
-            {
-                "domId": str(msg.get("dom_id") or ""),
-                "before": before if isinstance(before, list) else [],
-                "minWidth": max(1, int(width or 1)),
-                "minHeight": max(1, int(height or 1)),
-            },
-        )
-        urls = [str(url).strip() for url in state or [] if str(url).strip()]
-        if download_url and download_url not in urls:
-            urls.insert(0, download_url)
-        return urls
-    except Exception as exc:
-        debug_logger.info(
-            "MAX_IMAGE_VIEWER_FALLBACK_UNAVAILABLE chat_id=%s source_id=%s error=%s",
-            chat_id, msg.get("source_id") or msg.get("idx") or "?", log_preview(exc, 180),
-        )
-        return []
-    finally:
-        if clicked:
-            try:
-                page.keyboard.press("Escape")
-                page.wait_for_timeout(120)
-            except Exception:
-                pass
 
 
 def _warmup_captioned_photo_card(page, msg: dict, chat_id: int = 0) -> None:
@@ -9260,7 +9113,6 @@ def parse_max_group_media(
                 _warmup_captioned_photo_card(page, msg, chat_id=chat_id)
 
             non_image_urls = set()
-            photo_viewer_fallbacks_used = 0
             for candidate_group in image_candidate_groups:
                 best_image = None
                 best_image_rank = (0, 0, 0, 0)
@@ -9301,32 +9153,6 @@ def parse_max_group_media(
                 if best_image is None or max(best_image_rank[1:3]) < 1024:
                     for img_url in candidate_group[8:16]:
                         consider_image_candidate(img_url)
-                if (
-                    candidate_group
-                    and (best_image is None or max(best_image_rank[1:3]) < 1024)
-                    and photo_viewer_fallbacks_used < 3
-                ):
-                    photo_viewer_fallbacks_used += 1
-                    target_url = str((best_image or {}).get("url") or candidate_group[0])
-                    viewer_urls = _open_photo_viewer_candidate_urls(
-                        page, msg, target_url,
-                        best_image_rank[1] if best_image else 0,
-                        best_image_rank[2] if best_image else 0,
-                        chat_id=chat_id,
-                    )
-                    debug_logger.info(
-                        "MAX_IMAGE_VIEWER_FALLBACK chat_id=%s source_id=%s current=%sx%s candidate_urls=%s",
-                        chat_id, msg.get("source_id") or msg.get("idx") or "?",
-                        best_image_rank[1] if best_image else 0,
-                        best_image_rank[2] if best_image else 0,
-                        len(viewer_urls),
-                    )
-                    for viewer_url in viewer_urls[:6]:
-                        if viewer_url in emoji_image_urls or viewer_url in candidate_group:
-                            continue
-                        candidate_group.append(viewer_url)
-                        consider_image_candidate(viewer_url)
-
                 if best_image:
                     best_image["width"] = best_image_rank[1]
                     best_image["height"] = best_image_rank[2]
