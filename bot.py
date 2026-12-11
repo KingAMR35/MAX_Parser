@@ -198,10 +198,6 @@ def _telegram_media_input(media: dict, post: dict, caption: str = ""):
     file_obj = _media_to_bytesio(media)
     parse_mode = "HTML" if caption else None
     if media.get("type") == "image":
-        if media.get("send_as_document"):
-            return types.InputMediaDocument(
-                file_obj, caption=caption or None, parse_mode=parse_mode
-            )
         return types.InputMediaPhoto(file_obj, caption=caption or None, parse_mode=parse_mode)
 
     details = _video_upload_details(media, post)
@@ -1457,22 +1453,11 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
     has_voice_or_circle=any(m.get("type") in ("voice","video_note") for m in send_media)
     caption_pending=bool(actual_text) and not special_sent and not has_voice_or_circle
 
-    preserve_original_image = any(
-        media.get("type") == "image" and media.get("send_as_document")
-        for media in send_media
-    )
-    album_media = (
-        [
-            media for media in send_media
-            if media.get("type") == "image" and media.get("send_as_document")
-        ]
-        if preserve_original_image
-        else [
-            media for media in send_media
-            if media.get("type") == "image"
-            or (media.get("type") == "video" and _media_is_mp4_file(media))
-        ]
-    )
+    album_media = [
+        media for media in send_media
+        if media.get("type") == "image"
+        or (media.get("type") == "video" and _media_is_mp4_file(media))
+    ]
     album_sent_ids=set()
     if len(album_media)>=2:
         for start in range(0,len(album_media),10):
@@ -1530,18 +1515,7 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
         filename=media.get("filename") or "document.bin"
         try:
             if media_type=="image":
-                if media.get("send_as_document"):
-                    if caption_pending and len(msg_text)<=1024:
-                        _telegram_call(
-                            bot.send_document, destination_chat_id, obj,
-                            caption=msg_text, parse_mode="HTML",
-                        )
-                        caption_pending=False
-                    else:
-                        _telegram_call(
-                            bot.send_document, destination_chat_id, obj,
-                        )
-                elif caption_pending and len(msg_text)<=1024:
+                if caption_pending and len(msg_text)<=1024:
                     _telegram_call(bot.send_photo,destination_chat_id,obj,caption=msg_text,parse_mode="HTML")
                     caption_pending=False
                 else:
