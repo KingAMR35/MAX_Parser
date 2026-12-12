@@ -5079,6 +5079,138 @@ def _refresh_card_image_urls(page, msg: dict, chat_id: int = 0) -> list[str]:
     return out
 
 
+def _open_exact_photo_viewer_candidate_urls(
+    page, msg: dict, target_url: str, chat_id: int = 0
+) -> list[str]:
+    """Open one image from this exact message and read only its viewer image URLs.
+
+    This never collects page-wide resources: it returns URLs only from the viewer
+    opened by clicking the matched image in this message card. A successful return
+    leaves the viewer open so blob URLs can be fetched before the caller closes it.
+    """
+    clicked = False
+    original_url = ""
+    try:
+        card = _strict_message_card_locator(page, msg)
+        if card.count() == 0:
+            return []
+        original_url = str(page.url or "")
+        # A previous/open viewer would make the source ambiguous; fail closed.
+        viewer_already_open = page.evaluate(r"""() => {
+            const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>0;};
+            return Array.from(document.querySelectorAll('body *')).some(el=>{
+                const meta=[el.className||'',el.id||'',el.getAttribute?.('role')||'',el.getAttribute?.('aria-modal')||'',el.getAttribute?.('data-testid')||''].join(' ').toLowerCase();
+                return visible(el)&&(/dialog|lightbox|gallery|image.?viewer|photo.?viewer|media.?viewer|image.?preview|photo.?preview|media.?preview/.test(meta)||el.getAttribute?.('aria-modal')==='true');
+            });
+        }""")
+        if viewer_already_open:
+            return []
+        card.scroll_into_view_if_needed(timeout=1200)
+        matches = card.locator("img").evaluate_all(
+            r"""(images, target) => {
+                const normalize=value=>{try{return new URL(String(value||''),location.href).href;}catch(e){return String(value||'');}};
+                const attrs=['src','data-src','data-lazy-src','data-original','data-original-src','data-full-size','data-full-src','data-download-url','data-file-url','data-attachment-url','data-content-url','data-photo-url','data-image-url'];
+                return images.map((img,index)=>{
+                    const urls=[];
+                    const add=value=>{const url=normalize(value);if(url&&!urls.includes(url))urls.push(url);};
+                    add(img.currentSrc);add(img.getAttribute('src'));
+                    for(const attr of attrs)add(img.getAttribute(attr));
+                    for(let node=img.parentElement,depth=0;node&&depth<4;node=node.parentElement,depth++){
+                        const wrappedImages=node.querySelectorAll?.('img');
+                        if(!wrappedImages||wrappedImages.length!==1||wrappedImages[0]!==img)break;
+                        for(const attr of ['data-original','data-original-src','data-full-size','data-full-src','data-download-url','data-file-url','data-attachment-url','data-content-url','data-photo-url','data-image-url'])add(node.getAttribute?.(attr));
+                    }
+                    add(img.closest('a[href]')?.getAttribute('href'));
+                    const srcset=img.getAttribute('srcset')||img.getAttribute('data-srcset')||'';
+                    for(const entry of srcset.split(','))add(entry.trim().split(/\s+/)[0]);
+                    return {index,matched:urls.includes(normalize(target))};
+                });
+            }""",
+            target_url,
+        )
+        match = next((item for item in matches if item.get("matched")), None)
+        if not match:
+            return []
+
+        image = card.locator("img").nth(int(match["index"]))
+        image.scroll_into_view_if_needed(timeout=800)
+        image.click(timeout=1300, force=True)
+        clicked = True
+        page.wait_for_timeout(350)
+        current = urlparse(str(page.url or ""))
+        expected = urlparse(original_url)
+        if (current.scheme, current.netloc, current.path) != (expected.scheme, expected.netloc, expected.path):
+            raise RuntimeError("MAX changed chat route after opening the image")
+
+        result = page.evaluate(r"""() => {
+            const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>40&&r.height>40&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>0;};
+            const isViewer=node=>{
+                const meta=[node.className||'',node.id||'',node.getAttribute?.('role')||'',node.getAttribute?.('aria-modal')||'',node.getAttribute?.('data-testid')||'',node.getAttribute?.('aria-label')||''].join(' ').toLowerCase();
+                return node.getAttribute?.('aria-modal')==='true'||node.getAttribute?.('role')==='dialog'||/dialog|lightbox|gallery|image.?viewer|photo.?viewer|media.?viewer|image.?preview|photo.?preview|media.?preview/.test(meta);
+            };
+            const images=[];
+            for(const img of document.querySelectorAll('img')){
+                if(!visible(img)||!img.naturalWidth||!img.naturalHeight)continue;
+                let root=null,slide=null,node=img;
+                for(let depth=0;node&&depth<12;node=node.parentElement,depth++){
+                    if(isViewer(node)){root=node;break;}
+                }
+                if(!root)continue;
+                node=img.parentElement;
+                for(let depth=0;node&&node!==root&&depth<8;node=node.parentElement,depth++){
+                    const meta=[node.className||'',node.getAttribute?.('aria-current')||'',node.getAttribute?.('data-active')||'',node.getAttribute?.('aria-selected')||''].join(' ').toLowerCase();
+                    if(/active|current|selected|aria-current|true/.test(meta)){slide=node;break;}
+                }
+                const urls=[],add=(value,score)=>{
+                    let url=String(value||'').trim();
+                    if(!/^(https?:|blob:|\/\/|\/)/i.test(url))return;
+                    try{if(url.startsWith('//'))url=location.protocol+url;else if(url.startsWith('/'))url=new URL(url,location.href).href;}catch(e){}
+                    if(!urls.some(item=>item.url===url))urls.push({url,score});
+                };
+                add(img.getAttribute('data-original')||img.getAttribute('data-original-src')||img.getAttribute('data-full-size')||img.getAttribute('data-full-src')||img.getAttribute('data-download-url')||img.getAttribute('data-file-url')||img.getAttribute('data-attachment-url')||img.getAttribute('data-content-url'),100000);
+                add(img.currentSrc,50000);add(img.getAttribute('src'),40000);
+                for(const entry of String(img.getAttribute('srcset')||img.getAttribute('data-srcset')||'').split(','))add(entry.trim().split(/\s+/)[0],30000);
+                for(let parent=img.parentElement,depth=0;parent&&parent!==root&&depth<6;parent=parent.parentElement,depth++){
+                    const meta=[parent.className||'',parent.id||''].join(' ').toLowerCase();
+                    if(parent.querySelectorAll('img').length>4)break;
+                    for(const attr of ['data-original','data-original-src','data-full-size','data-full-src','data-download-url','data-file-url','data-attachment-url','data-content-url'])add(parent.getAttribute?.(attr),20000-depth);
+                }
+                urls.sort((a,b)=>b.score-a.score);
+                const rect=img.getBoundingClientRect();
+                images.push({urls,width:img.naturalWidth,height:img.naturalHeight,area:rect.width*rect.height,active:Boolean(slide)});
+            }
+            if(!images.length)return [];
+            const active=images.filter(item=>item.active);
+            let pool=active.length?active:images;
+            if(pool.length>1){
+                pool.sort((a,b)=>(b.width*b.height-a.width*a.height)||(b.area-a.area));
+                const first=pool[0],second=pool[1];
+                if(!first.active&&first.width*first.height===second.width*second.height&&Math.abs(first.area-second.area)<100)return [];
+                pool=[first];
+            }
+            return pool[0].urls.slice(0,12).map(item=>item.url);
+        }""")
+        urls = [str(value).strip() for value in (result or []) if str(value).strip()]
+        if urls:
+            return urls
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(100)
+        clicked = False
+        return []
+    except Exception as exc:
+        debug_logger.info(
+            "MAX_SCOPED_PHOTO_VIEWER_UNAVAILABLE chat_id=%s source_id=%s error=%s",
+            chat_id, msg.get("source_id") or msg.get("idx") or "?", log_preview(exc, 180),
+        )
+        if clicked:
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(100)
+            except Exception:
+                pass
+        return []
+
+
 def _warmup_captioned_photo_card(page, msg: dict, chat_id: int = 0) -> None:
     """Force only the current captioned-photo card to materialize its image."""
     try:
@@ -7429,6 +7561,11 @@ def parse_max_group_media(
                             addRanked(safeAttr(img, attr), 100000);
                         }
                         for (let node = img.parentElement, depth = 1; node && node !== row && depth <= 4; node = node.parentElement, depth++) {
+                            // A wrapper shared by several photos can carry a URL for
+                            // another attachment. Trust wrapper variants only when
+                            // this wrapper belongs to exactly this image.
+                            const wrappedImages = node.querySelectorAll("img");
+                            if (wrappedImages.length !== 1 || wrappedImages[0] !== img) break;
                             for (const attr of ["data-original", "data-original-src", "data-full-size", "data-full-src", "data-download-url", "data-file-url", "data-attachment-url", "data-content-url", "data-photo-url", "data-image-url"]) {
                                 addRanked(safeAttr(node, attr), 39000 - depth);
                             }
@@ -7451,7 +7588,7 @@ def parse_max_group_media(
                                 const width = descriptor.match(/^(\d+(?:\.\d+)?)w$/i);
                                 const density = descriptor.match(/^(\d+(?:\.\d+)?)x$/i);
                                 const score = width ? Number(width[1]) : density ? Number(density[1]) * 1000 : 1;
-                                responsive.push({url, score});
+                                if (!responsive.some(item => item.url === url)) responsive.push({url, score});
                             }
                         };
                         addSrcset(safeAttr(img, "srcset") || safeAttr(img, "data-srcset"));
@@ -9072,16 +9209,31 @@ def parse_max_group_media(
             # настоящий src только после того, как карточка попала в viewport.
             # Добавляем его как альтернативу той же фотографии, а не как новую:
             # иначе один снимок мог приходить несколько раз.
-            refreshed_image_urls = _refresh_card_image_urls(page, msg, chat_id=chat_id)
-            for index, value in enumerate(refreshed_image_urls):
-                url = str(value or "").strip()
-                if not url or url in emoji_image_urls:
-                    continue
-                if index < len(image_candidate_groups):
-                    if url not in image_candidate_groups[index]:
-                        image_candidate_groups[index].insert(0, url)
-                elif not any(url in group for group in image_candidate_groups):
-                    image_candidate_groups.append([url])
+            refreshed_image_urls = [
+                str(value or "").strip()
+                for value in _refresh_card_image_urls(page, msg, chat_id=chat_id)
+                if str(value or "").strip() and str(value or "").strip() not in emoji_image_urls
+            ]
+            if len(image_candidate_groups) == 1:
+                # With one photo in the message, every live URL from this exact
+                # card can only be another rendition of that photo.
+                for url in refreshed_image_urls:
+                    if url not in image_candidate_groups[0]:
+                        image_candidate_groups[0].insert(0, url)
+            elif not image_candidate_groups:
+                # No initial URL was exposed; keep each live-card image isolated
+                # instead of merging several photos into one rendition group.
+                image_candidate_groups.extend([[url] for url in refreshed_image_urls])
+            else:
+                # The refresh helper returns a flat list, so its order cannot
+                # safely identify which attachment owns a new URL in an album.
+                # Keep the original per-image candidates instead of guessing.
+                if refreshed_image_urls:
+                    debug_logger.debug(
+                        "MAX_IMAGE_REFRESH_URLS_SKIPPED chat_id=%s source_id=%s reason=ambiguous_multi_photo_card refreshed=%s groups=%s",
+                        chat_id, msg.get("source_id") or msg.get("idx") or "?",
+                        len(refreshed_image_urls), len(image_candidate_groups),
+                    )
             rich_url_overlaps = {
                 url for group in image_candidate_groups for url in group if url in rich_media_urls
             }
@@ -9118,11 +9270,11 @@ def parse_max_group_media(
                 best_image_rank = (0, 0, 0, 0)
                 candidate_renditions = []
 
-                def consider_image_candidate(img_url):
+                def consider_image_candidate(img_url, preloaded_media=None):
                     nonlocal best_image, best_image_rank
                     if img_url in emoji_image_urls:
                         return
-                    media = get_media_bytes(
+                    media = preloaded_media or get_media_bytes(
                         img_url,
                         media_type="image",
                         chat_id=chat_id,
@@ -9148,11 +9300,49 @@ def parse_max_group_media(
                         best_image = media
                         best_image_rank = rank
 
-                for img_url in candidate_group[:8]:
+                # The first available rendition is often a MAX thumbnail. Do not
+                # stop after it reaches an arbitrary size threshold: later URLs
+                # from the same exact image can still be sharper or less compressed.
+                for img_url in candidate_group[:16]:
                     consider_image_candidate(img_url)
-                if best_image is None or max(best_image_rank[1:3]) < 1024:
-                    for img_url in candidate_group[8:16]:
-                        consider_image_candidate(img_url)
+                if best_image and max(best_image_rank[1:3]) < 1280:
+                    target_visual = _image_visual_hash(bytes(best_image.get("bytes") or b""))
+                    viewer_urls = _open_exact_photo_viewer_candidate_urls(
+                        page, msg, str(best_image.get("url") or ""), chat_id=chat_id,
+                    )
+                    if viewer_urls:
+                        debug_logger.info(
+                            "MAX_SCOPED_PHOTO_VIEWER_CANDIDATES chat_id=%s source_id=%s count=%s thumbnail=%sx%s",
+                            chat_id, msg.get("source_id") or msg.get("idx") or "?",
+                            len(viewer_urls), best_image_rank[1], best_image_rank[2],
+                        )
+                    try:
+                        for viewer_url in viewer_urls[:8]:
+                            if viewer_url in emoji_image_urls or viewer_url in candidate_group:
+                                continue
+                            viewer_media = get_media_bytes(
+                                viewer_url, media_type="image", chat_id=chat_id,
+                                context=context, page=page,
+                            )
+                            if not viewer_media or not viewer_media.get("bytes") or viewer_media.get("type") != "image":
+                                continue
+                            viewer_visual = _image_visual_hash(bytes(viewer_media.get("bytes") or b""))
+                            if not _similar_visual_image(target_visual, viewer_visual):
+                                debug_logger.warning(
+                                    "MAX_SCOPED_PHOTO_VIEWER_REJECTED chat_id=%s source_id=%s reason=image_identity_mismatch url=%s",
+                                    chat_id, msg.get("source_id") or msg.get("idx") or "?",
+                                    log_preview(viewer_url, 120),
+                                )
+                                continue
+                            candidate_group.append(viewer_url)
+                            consider_image_candidate(viewer_url, preloaded_media=viewer_media)
+                    finally:
+                        if viewer_urls:
+                            try:
+                                page.keyboard.press("Escape")
+                                page.wait_for_timeout(100)
+                            except Exception:
+                                pass
                 if best_image:
                     best_image["width"] = best_image_rank[1]
                     best_image["height"] = best_image_rank[2]
