@@ -247,7 +247,6 @@ try:
 except (TypeError, ValueError):
     MAX_CONCURRENT_CHAT_PARSERS = 2
 PARSER_CYCLE_INTERVAL_SECONDS = 30
-PARSER_WAKE_EVENT = threading.Event()
 try:
     TELEGRAM_MIN_SEND_INTERVAL_SECONDS = max(
         0.05, float(os.getenv("TELEGRAM_MIN_SEND_INTERVAL_SECONDS", "0.1"))
@@ -889,6 +888,103 @@ def _find_sent_parser_record(record_id):
             (dict(item) for item in _sent_parser_messages if item.get("record_id") == record_id),
             None,
         )
+
+
+def _copy_sent_parser_record_to_destination(record, copy_message=None):
+    """Resend the exact Telegram messages stored for one parsed MAX record."""
+    record = record if isinstance(record, dict) else {}
+    target_value = record.get("destination_chat_id")
+    if not target_value:
+        try:
+            source_chat_id = int(record.get("chat_id") or 0)
+        except (TypeError, ValueError):
+            source_chat_id = 0
+        linked_chat = get_chat_by_id(source_chat_id) if source_chat_id else None
+        target_value = (linked_chat or {}).get("destination_chat_id")
+    try:
+        target_chat_id = int(target_value or 0)
+    except (TypeError, ValueError):
+        target_chat_id = 0
+    if not target_chat_id:
+        return target_chat_id, [], [(0, ValueError("missing destination chat"))]
+    message_ids = []
+    for value in record.get("message_ids") or []:
+        try:
+            message_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if message_id > 0 and message_id not in message_ids:
+            message_ids.append(message_id)
+    if not message_ids:
+        return target_chat_id, [], [(0, ValueError("no stored Telegram message IDs"))]
+
+    copy_fn = copy_message or bot.copy_message
+    copied_ids = []
+    failures = []
+    for source_message_id in message_ids[:20]:
+        try:
+            result = copy_fn(target_chat_id, target_chat_id, source_message_id)
+            copied_id = getattr(result, "message_id", None)
+            if copied_id is None and isinstance(result, dict):
+                copied_id = result.get("message_id")
+            copied_id = int(copied_id or 0)
+            if copied_id <= 0:
+                raise RuntimeError("Telegram не вернул ID повторной копии")
+            copied_ids.append(copied_id)
+        except Exception as error:
+            failures.append((source_message_id, error))
+    return target_chat_id, copied_ids, failures
+
+
+def _resend_sent_parser_record(record, copy_message=None):
+    """Copy a parsed post back to its Telegram destination and track the copy."""
+    record = record if isinstance(record, dict) else {}
+    target_chat_id, copied_ids, failures = _copy_sent_parser_record_to_destination(
+        record, copy_message=copy_message,
+    )
+    cancel_message_reparse_request(int(record.get("chat_id") or 0), record)
+    if not copied_ids:
+        return target_chat_id, copied_ids, failures
+
+    replay_preview = re.sub(
+        r"\s+", " ", str(record.get("preview") or "Повторная отправка")
+    ).strip()[:100]
+    replay_record = {
+        "record_id": uuid.uuid4().hex[:12],
+        "chat_id": int(record.get("chat_id") or target_chat_id),
+        "destination_chat_id": target_chat_id,
+        "message_ids": copied_ids,
+        "source_id": f"bot:{copied_ids[0]}",
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+        "preview": f"Повторно: {replay_preview}"[:120],
+        "full_text": str(record.get("full_text") or "")[:4000],
+        "emoji_text": str(record.get("emoji_text") or "")[:2000],
+        "media_details": list(record.get("media_details") or [])[:20],
+        "poll": record.get("poll"),
+        "location": record.get("location"),
+        "partial": bool(failures),
+        "captioned": True,
+        "text_sent": True,
+        "has_media": bool(record.get("has_media")),
+        "media_hashes": [],
+        "source_id_is_index": False,
+        "is_outgoing": False,
+        "name": "MAX_Parser",
+        "origin": "bot",
+    }
+    _append_sent_parser_record(replay_record)
+    try:
+        _sync_max_send_button(
+            int(record.get("chat_id") or 0),
+            anchor_message_id=copied_ids[-1],
+            destination_chat_id=target_chat_id,
+        )
+    except Exception as error:
+        debug_logger.warning(
+            "ADMIN_MAX_MESSAGE_RESEND_BUTTON_SYNC_FAILED chat_id=%s error_type=%s",
+            record.get("chat_id"), type(error).__name__,
+        )
+    return target_chat_id, copied_ids, failures
 
 def _finish_sent_parser_record(record_id, remaining_ids):
     with _sent_parser_messages_lock:
@@ -2885,8 +2981,7 @@ def background_parser():
         try:
             active_chats = _get_payable_active_chats()
             if not active_chats:
-                PARSER_WAKE_EVENT.wait(max(1, PARSER_CYCLE_INTERVAL_SECONDS - (time.monotonic() - cycle_started)))
-                PARSER_WAKE_EVENT.clear()
+                time.sleep(max(1, PARSER_CYCLE_INTERVAL_SECONDS - (time.monotonic() - cycle_started)))
                 continue
             print(f"🔄 Начинаю параллельный парсинг {len(active_chats)} чатов...")
             with concurrent.futures.ThreadPoolExecutor(
@@ -2916,13 +3011,11 @@ def background_parser():
                 f"Следующий цикл через {wait_seconds:.1f} сек."
             )
             if wait_seconds:
-                PARSER_WAKE_EVENT.wait(wait_seconds)
-                PARSER_WAKE_EVENT.clear()
+                time.sleep(wait_seconds)
         except Exception as error:
             print(f"❌ Критическая ошибка парсера: {error}")
             _notify_admin_chat_error(None, error, stage="фоновый парсер")
-            PARSER_WAKE_EVENT.wait(max(1, PARSER_CYCLE_INTERVAL_SECONDS - (time.monotonic() - cycle_started)))
-            PARSER_WAKE_EVENT.clear()
+            time.sleep(max(1, PARSER_CYCLE_INTERVAL_SECONDS - (time.monotonic() - cycle_started)))
 
 
 load_message_cache()
@@ -4066,6 +4159,7 @@ def _show_admin_view_record(chat_id, message_id, record, page=0):
         ))
     if (
         record.get("source_id")
+        and record.get("message_ids")
         and record.get("origin") != "bot"
         and not record.get("is_outgoing")
     ):
@@ -12673,24 +12767,53 @@ def admin_callbacks(call):
         ):
             bot.answer_callback_query(call.id, "Сообщение MAX больше не найдено", show_alert=True)
             return
-        try:
-            reset = remove_message_cache_entry_for_reparse(
-                int(record.get("chat_id") or 0), record
+        if not record.get("message_ids"):
+            bot.answer_callback_query(
+                call.id, "Для этого сообщения не сохранилась копия в Telegram.", show_alert=True
             )
+            return
+        # Acknowledge the click before Telegram's copy request. The API call can
+        # take several seconds, during which an unanswered callback looks dead.
+        bot.answer_callback_query(call.id, "⏳ Повторно отправляю сохранённое сообщение…")
+        try:
+            target_chat_id, copied_ids, failures = _resend_sent_parser_record(record)
         except Exception as error:
-            reset = False
+            copied_ids = []
+            failures = [(0, error)]
             debug_logger.exception(
-                "ADMIN_MAX_MESSAGE_CACHE_RESET_FAILED admin_id=%s record_id=%s",
+                "ADMIN_MAX_MESSAGE_RESEND_FAILED admin_id=%s record_id=%s",
                 call.from_user.id, record_id,
             )
-        if not reset:
-            bot.answer_callback_query(call.id, "Не удалось сбросить кэш этого сообщения", show_alert=True)
+            target_chat_id = int(record.get("destination_chat_id") or record.get("chat_id") or 0)
+        for source_message_id, error in failures:
+            debug_logger.warning(
+                "ADMIN_MAX_MESSAGE_RESEND_PART_FAILED admin_id=%s record_id=%s source_message_id=%s error_type=%s error=%s",
+                call.from_user.id, record_id, source_message_id,
+                type(error).__name__, log_preview(error, 200),
+            )
+        if not copied_ids:
+            failure_text = ""
+            if failures:
+                failure_text = re.sub(r"\s+", " ", str(failures[0][1]))[:110]
+            result_text = (
+                "❌ Не удалось повторно отправить сохранённую копию. "
+                + (failure_text or "Оригинал Telegram недоступен.")
+            )
         else:
-            PARSER_WAKE_EVENT.set()
-            bot.answer_callback_query(
-                call.id,
-                "Запрос принят. Выбранное сообщение будет отправлено повторно в следующем цикле парсинга.",
-                show_alert=True,
+            debug_logger.info(
+                "ADMIN_MAX_MESSAGE_RESENT admin_id=%s record_id=%s destination_chat_id=%s copied=%s failed=%s",
+                call.from_user.id, record_id, target_chat_id, len(copied_ids), len(failures),
+            )
+            result_text = (
+                f"✅ Сообщение отправлено повторно. Частей: {len(copied_ids)}"
+                + (f"; не скопировано: {len(failures)}" if failures else "")
+            )
+        try:
+            bot.send_message(call.message.chat.id, result_text, **NO_PREVIEW)
+        except Exception as error:
+            debug_logger.warning(
+                "ADMIN_MAX_MESSAGE_RESEND_RESULT_NOTIFY_FAILED admin_id=%s record_id=%s error_type=%s",
+                call.from_user.id, record_id, type(error).__name__,
             )
         _show_admin_view_record(
             call.message.chat.id, call.message.message_id, record, page=page

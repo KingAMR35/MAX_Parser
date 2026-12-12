@@ -3114,6 +3114,54 @@ def remove_message_cache_entry_for_reparse(chat_id: int, record: dict) -> bool:
     )
     return True
 
+
+def cancel_message_reparse_request(chat_id: int, record: dict) -> int:
+    """Cancel any queued source reparse for a record before an exact resend."""
+    try:
+        chat_id = int(chat_id)
+    except (TypeError, ValueError):
+        return 0
+    record = record if isinstance(record, dict) else {}
+    source_id = str(record.get("source_id") or "").strip()
+    if not source_id:
+        return 0
+    media_hashes = [str(value).strip() for value in record.get("media_hashes") or [] if str(value).strip()]
+    stub = {
+        "source_id": source_id,
+        "source_id_is_index": bool(record.get("source_id_is_index")),
+        "idx": source_id,
+        "name": str(record.get("name") or "Аноним"),
+        "text": str(record.get("full_text") or ""),
+        "date": str(record.get("date") or ""),
+        "time": str(record.get("time") or ""),
+        "location": record.get("location"),
+        "poll": record.get("poll"),
+        "contact": None,
+        "special": {key: record.get(key) for key in ("location", "poll") if record.get(key)},
+        "media_files": [{"hash": value} for value in media_hashes],
+    }
+    tokens = set(_forced_reparse_tokens(stub))
+    tokens.update(
+        str(value).strip()
+        for value in (record.get("reparse_tokens") or [])
+        if str(value).strip().startswith("reparse-v1:")
+    )
+    old_token = str(record.get("reparse_token") or "").strip()
+    if old_token.startswith("reparse-v1:"):
+        tokens.add(old_token)
+    if not tokens:
+        return 0
+    with MESSAGE_CACHE_LOCK:
+        pending = forced_reparse_message_ids_by_chat.get(chat_id, set())
+        removed = len(tokens.intersection(pending))
+        pending.difference_update(tokens)
+        if not pending:
+            forced_reparse_message_ids_by_chat.pop(chat_id, None)
+        ambiguous_forced_reparse_signatures_by_chat.pop(chat_id, None)
+    if removed:
+        save_message_cache()
+    return removed
+
 def is_new_media(data=None, chat_id: int = 0, url=None, media_hash=None) -> bool:
     if not isinstance(chat_id, int):
         print(f"⚠️ Некорректный chat_id в is_new_media: {chat_id}")
