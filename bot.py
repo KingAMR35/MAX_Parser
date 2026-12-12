@@ -748,6 +748,10 @@ def _record_parser_sent_post(
         "sent_at": datetime.now(timezone.utc).isoformat(),
         "preview": preview,
         "full_text": str(post.get("text") or "")[:4000],
+        # Keep the complete replay identity separately: full_text is capped for
+        # storage/display, while index-only MAX rows need their complete
+        # signature to distinguish them from neighboring rows.
+        "reparse_token": get_message_reparse_token(post),
         "emoji_text": "".join(str(value) for value in (post.get("emoji_texts") or []))[:2000],
         "media_details": media_details[:20],
         "poll": dict(post.get("poll") or {}) if isinstance(post.get("poll"), dict) else None,
@@ -824,6 +828,7 @@ def _mark_parser_record_captioned(record_id: str, post: dict):
             updated["text_sent"] = False
             updated["preview"] = preview or updated.get("preview") or "Медиа или вложение"
             updated["full_text"] = str(post.get("text") or "")[:4000]
+            updated["reparse_token"] = get_message_reparse_token(post)
             updated["emoji_text"] = "".join(str(value) for value in (post.get("emoji_texts") or []))[:2000]
             updated["name"] = str(post.get("name") or updated.get("name") or "")[:100]
             updated["date"] = str(post.get("date") or updated.get("date") or "")[:32]
@@ -857,6 +862,7 @@ def _mark_parser_record_text_sent(record_id: str, post: dict, message_ids):
             updated["text_sent"] = True
             updated["preview"] = preview or updated.get("preview") or "Медиа или вложение"
             updated["full_text"] = str(post.get("text") or "")[:4000]
+            updated["reparse_token"] = get_message_reparse_token(post)
             updated["emoji_text"] = "".join(str(value) for value in (post.get("emoji_texts") or []))[:2000]
             _sent_parser_messages[index] = updated
             _save_sent_parser_messages_locked()

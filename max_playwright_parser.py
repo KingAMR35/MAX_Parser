@@ -336,16 +336,35 @@ def _cap_initial_message_batch(messages: list[dict]) -> list[dict]:
     return ordered[-MAX_INITIAL_MESSAGES_TO_DELIVER:]
 
 
-def _is_forced_reparse_message(message: dict, chat_id=None) -> bool:
+def _forced_reparse_token(message: dict) -> str:
     source_id = str((message or {}).get("source_id") or "").strip()
     if not source_id:
+        return ""
+    message = message or {}
+    if not message.get("source_id_is_index"):
+        return f"reparse-v1:id:{source_id}"
+    signature = _get_post_text_signature(_message_cache_stub(message))
+    signature_hash = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:24]
+    # data-index can shift when MAX inserts/reorders system rows. Bind the
+    # replay to author/text/date/time instead of that unstable position.
+    return f"reparse-v1:sig:{signature_hash}"
+
+
+def get_message_reparse_token(message: dict) -> str:
+    """Return the durable identity used by the admin's one-message replay action."""
+    return _forced_reparse_token(message)
+
+
+def _is_forced_reparse_message(message: dict, chat_id=None) -> bool:
+    token = _forced_reparse_token(message)
+    if not token:
         return False
     try:
         target_chat_id = int(chat_id if chat_id is not None else (message or {}).get("chat_id") or 0)
     except (TypeError, ValueError):
         return False
     with MESSAGE_CACHE_LOCK:
-        return source_id in forced_reparse_message_ids_by_chat.get(target_chat_id, set())
+        return token in forced_reparse_message_ids_by_chat.get(target_chat_id, set())
 
 
 def _is_older_than_uncached_window(message: dict, now=None, chat_id=None) -> bool:
@@ -2478,7 +2497,8 @@ def load_message_cache():
                         message_baseline_by_chat[int(chat_id_str)] = baseline
                 for chat_id_str, source_ids in data.get('forced_reparse_by_chat', {}).items():
                     forced_reparse_message_ids_by_chat[int(chat_id_str)] = {
-                        str(source_id) for source_id in source_ids if str(source_id).strip()
+                        str(source_id) for source_id in source_ids
+                        if str(source_id).startswith("reparse-v1:")
                     }
         except Exception:
             message_cache_by_chat = {}
@@ -2966,7 +2986,9 @@ def mark_message_seen(post: dict, chat_id: int = 0) -> None:
             message_cache_by_chat[chat_id].add(legacy_hash)
         source_id = str(post.get("source_id") or "").strip()
         if source_id:
-            forced_reparse_message_ids_by_chat.get(chat_id, set()).discard(source_id)
+            forced_reparse_message_ids_by_chat.get(chat_id, set()).discard(
+                _forced_reparse_token(post)
+            )
             baseline = message_baseline_by_chat.get(chat_id)
             if baseline and baseline.get("initialized") and not post.get("source_id_is_index"):
                 if re.fullmatch(r"-?\d+", source_id):
@@ -3006,9 +3028,14 @@ def remove_message_cache_entry_for_reparse(chat_id: int, record: dict) -> bool:
     }
     stable_key = get_legacy_message_hash(stub)
     target_key = stable_key or get_message_hash(stub)
+    forced_token = str(record.get("reparse_token") or "").strip()
+    if not forced_token.startswith("reparse-v1:"):
+        forced_token = _forced_reparse_token(stub)
+    if not forced_token:
+        return False
     with MESSAGE_CACHE_LOCK:
         message_cache_by_chat.setdefault(chat_id, set()).discard(target_key)
-        forced_reparse_message_ids_by_chat.setdefault(chat_id, set()).add(source_id)
+        forced_reparse_message_ids_by_chat.setdefault(chat_id, set()).add(forced_token)
         photo_cache_by_chat.setdefault(chat_id, set()).difference_update(media_hashes)
     save_message_cache()
     save_photo_cache()
@@ -4911,173 +4938,6 @@ def _download_document_from_message_card(page, context, msg: dict, chat_id: int 
     except Exception as e:
         print(f"[{chat_id}] ❌ Ошибка поиска карточки документа: {e}")
     return None
-
-def _refresh_card_image_urls(page, msg: dict, chat_id: int = 0) -> list[str]:
-    """Re-read image URLs from the live MAX card immediately before download."""
-    out=[]; seen=set()
-    try:
-        card=_strict_message_card_locator(page,msg)
-        if card.count()==0: return []
-        try:
-            card.scroll_into_view_if_needed(timeout=1500)
-            page.wait_for_timeout(140)
-            imgs=card.locator("img")
-            for i in range(min(imgs.count(), 12)):
-                try:
-                    img = imgs.nth(i)
-                    excluded = img.evaluate("""img=>{
-                        const item=img.closest('[data-max-parser-message-id]')||img.closest('.item')||img.parentElement;
-                        if(!item)return false;
-                        const blocks=[];
-                        const marker=item.querySelector('.link button.mark');
-                        if(marker)blocks.push(marker.closest('.link')||marker.parentElement||marker);
-                        for(const selector of ['[class*="reply" i]','[class*="quoted" i]','[class*="quote" i]','[data-testid*="reply" i]','[data-testid*="quote" i]']){
-                            try{item.querySelectorAll(selector).forEach(node=>{if(!blocks.some(block=>block===node||block.contains(node)))blocks.push(node);});}catch(e){}
-                        }
-                        return blocks.some(block=>block===img||block.contains(img));
-                    }""")
-                    if excluded:
-                        continue
-                    img.scroll_into_view_if_needed(timeout=700)
-                    page.wait_for_timeout(90)
-                except Exception:
-                    continue
-            card.evaluate("""card=>{
-                const excluded=[];
-                const addExcluded=node=>{
-                    if(!node)return;
-                    if(excluded.some(existing=>existing===node||existing.contains(node)))return;
-                    for(let i=excluded.length-1;i>=0;i--){if(node.contains(excluded[i]))excluded.splice(i,1);}
-                    excluded.push(node);
-                };
-                const marker=card.querySelector('.link button.mark');
-                if(marker)addExcluded(marker.closest('.link')||marker.parentElement||marker);
-                for(const selector of ['[class*="reply" i]','[class*="quoted" i]','[class*="quote" i]','[data-testid*="reply" i]','[data-testid*="quote" i]']){
-                    try{card.querySelectorAll(selector).forEach(addExcluded);}catch(e){}
-                }
-                const inReply=node=>excluded.some(block=>block===node||block.contains(node));
-                for(const img of card.querySelectorAll('img')){
-                    if(inReply(img))continue;
-                    try{
-                        img.loading='eager';
-                        const attrs=['data-src','data-original','data-lazy-src','data-image','data-photo','data-image-url','data-photo-url','data-media-url','data-original-src','data-attachment-url','data-content-url'];
-                        const cur=img.currentSrc||img.getAttribute('src')||'';
-                        if(!cur || /^data:image/i.test(cur)){
-                            for(const a of attrs){ const v=img.getAttribute(a)||''; if(/^(https?:|blob:)/i.test(v)){ img.src=v; break; } }
-                        }
-                    }catch(e){}
-                }
-            }""")
-            page.wait_for_timeout(350)
-        except Exception: pass
-        values=card.locator("img, picture source, a[href]").evaluate_all(r"""els=>els.map(el=>{
-            const tag=(el.tagName||'').toLowerCase();
-            const excluded=[];
-            const addExcluded=node=>{
-                if(!node)return;
-                if(excluded.some(existing=>existing===node||existing.contains(node)))return;
-                for(let i=excluded.length-1;i>=0;i--){if(node.contains(excluded[i]))excluded.splice(i,1);}
-                excluded.push(node);
-            };
-            const item=el.closest('[data-max-parser-message-id]')||el.closest('.item');
-            const marker=item?.querySelector('.link button.mark');
-            if(marker)addExcluded(marker.closest('.link')||marker.parentElement||marker);
-            for(const selector of ['[class*="reply" i]','[class*="quoted" i]','[class*="quote" i]','[data-testid*="reply" i]','[data-testid*="quote" i]']){
-                try{item?.querySelectorAll(selector).forEach(addExcluded);}catch(e){}
-            }
-            if(excluded.some(block=>block===el||block.contains(el)))return {tag,meta:'',emoji:false,smallInlineImage:false,urls:[]};
-            const meta=[el.className||'',el.getAttribute?.('data-testid')||'',el.getAttribute?.('aria-label')||'',el.getAttribute?.('alt')||'',el.getAttribute?.('title')||'',el.getAttribute?.('data-type')||'',el.parentElement?.className||''].join(' ').toLowerCase();
-            const onlyEmojiLabel=value=>{
-                const text=String(value||'').trim();
-                const chars=Array.from(text);
-                const emojiPoint=cp=>(cp>=0x1F000&&cp<=0x1FAFF)||(cp>=0x2600&&cp<=0x27BF)||(cp>=0x2194&&cp<=0x21FF)||(cp>=0x2300&&cp<=0x23FF)||(cp>=0x2B00&&cp<=0x2BFF)||(cp>=0x1F1E6&&cp<=0x1F1FF)||[0x00A9,0x00AE,0x203C,0x2049,0x2122,0x2139,0x24C2,0x3030,0x303D,0x3297,0x3299].includes(cp);
-                const allowed=chars.every(char=>{
-                    const cp=char.codePointAt(0);
-                    return /\s/.test(char)||emojiPoint(cp)||(cp>=0x30&&cp<=0x39)||cp===0x23||cp===0x2A||cp===0xFE0E||cp===0xFE0F||cp===0x200D||cp===0x20E3||(cp>=0x1F3FB&&cp<=0x1F3FF);
-                });
-                return Boolean(text&&allowed&&chars.some(char=>emojiPoint(char.codePointAt(0))));
-            };
-            let emoji=false, sticker=false, node=el;
-            for(let depth=0;node&&depth<8;depth++,node=node.parentElement){
-                const nodeMeta=[node.className||'',node.getAttribute?.('data-testid')||'',node.getAttribute?.('data-type')||''].join(' ').toLowerCase();
-                if(/sticker|стикер/.test(nodeMeta)) sticker=true;
-                if(/(?:^|[ _:-])emoji(?:[ _:-]|$)|animated.?emoji|эмодзи|emoticon|smiley|custom.?emoji/i.test(nodeMeta)) emoji=true;
-                for(const attr of ['alt','aria-label','title','data-emoji','data-emoji-char','data-emoji-text']){
-                    if(onlyEmojiLabel(node.getAttribute?.(attr))) emoji=true;
-                }
-                const cp=[node.getAttribute?.('data-codepoint')||'',node.getAttribute?.('data-codepoints')||'',node.getAttribute?.('data-unicode')||''].join(' ');
-                if(/(?:^|\s)(?:U\+|0x)?[0-9a-f]{4,6}(?:[-,\s]+(?:U\+|0x)?[0-9a-f]{4,6})*(?:$|\s)/i.test(cp)) emoji=true;
-            }
-            const normalize=value=>{
-                let url=String(value||'').trim();
-                if(!/^(?:https?:|blob:|\/\/|\/)/i.test(url))return '';
-                try{if(url.startsWith('//'))url=location.protocol+url;else if(url.startsWith('/'))url=new URL(url,location.href).href;}catch(e){}
-                return url;
-            };
-            const ranked=[];
-            const rank=(value,score)=>{const url=normalize(value);if(url)ranked.push({url,score});};
-            const srcsetChoice=value=>{
-                let best=null;
-                for(const entry of String(value||'').split(',')){
-                    const parts=entry.trim().split(/\s+/),url=normalize(parts[0]);
-                    if(!url)continue;
-                    const width=String(parts[1]||'').match(/^(\d+(?:\.\d+)?)w$/i);
-                    const density=String(parts[1]||'').match(/^(\d+(?:\.\d+)?)x$/i);
-                    const score=width?Number(width[1]):density?Number(density[1])*1000:1;
-                    if(!best||score>best.score)best={url,score};
-                }
-                return best;
-            };
-            const href=(el.getAttribute?.('href')||'');
-            if(tag==='img'){
-                for(const attr of ['data-original','data-original-src','data-full-size','data-full-src','data-download-url','data-file-url','data-attachment-url','data-content-url'])rank(el.getAttribute?.(attr),100000);
-                const anchor=el.closest('a[href]'),anchorHref=anchor?.getAttribute('href')||'';
-                if(anchor&&/(?:\.(?:jpe?g|png|gif|webp|bmp|avif)(?:[?#]|$))|^blob:|photo|image|media|attachment|picture/i.test(anchorHref+' '+(anchor.className||'')))rank(anchorHref,95000);
-                const responsive=[];
-                const own=srcsetChoice(el.getAttribute?.('srcset')||el.getAttribute?.('data-srcset'));if(own)responsive.push(own);
-                const picture=el.closest('picture');
-                if(picture)for(const source of picture.querySelectorAll('source')){const choice=srcsetChoice(source.getAttribute('srcset')||source.getAttribute('data-srcset'));if(choice)responsive.push(choice);}
-                if(responsive.length){responsive.sort((a,b)=>b.score-a.score);rank(responsive[0].url,50000+Math.max(0,responsive[0].score)*10);}
-                for(const attr of ['data-photo-url','data-image-url','data-media-url'])rank(el.getAttribute?.(attr),40000);
-                rank(el.currentSrc,30000);rank(el.getAttribute?.('src')||el.src,20000);
-                for(const attr of ['data-src','data-lazy-src','data-photo','data-image'])rank(el.getAttribute?.(attr),10000);
-            }else if(tag==='source'){
-                if(!el.parentElement?.querySelector('img')){
-                    const choice=srcsetChoice(el.getAttribute?.('srcset')||el.getAttribute?.('data-srcset'));
-                    if(choice)rank(choice.url,50000+Math.max(0,choice.score)*10);
-                    else rank(el.getAttribute?.('data-original')||el.getAttribute?.('data-src')||el.getAttribute?.('src'),30000);
-                }
-            }else if(tag==='a'){
-                if(!el.querySelector('img')&&/(?:\.(?:jpe?g|png|gif|webp|bmp|avif)(?:[?#]|$))|^blob:|photo|image|media|attachment|picture/i.test(href+' '+meta))rank(href,95000);
-            }else{
-                if(el.querySelector?.('img'))return {tag,meta,emoji:emoji&&!sticker,smallInlineImage:false,urls:[]};
-                for(const attr of ['data-original','data-original-src','data-full-size','data-full-src','data-download-url','data-file-url','data-attachment-url','data-content-url','data-photo-url','data-image-url','data-media-url','data-image','data-photo','data-src','data-lazy-src'])rank(el.getAttribute?.(attr),40000);
-                try{const bg=getComputedStyle(el).backgroundImage||'';const m=bg.match(/url\([\"']?(.*?)[\"']?\)/i);if(m)rank(m[1],30000);}catch(e){}
-            }
-            ranked.sort((a,b)=>b.score-a.score);
-            const urls=ranked.length?[ranked[0].url]:[];
-            const anchorLooksLikeImage=tag!=='a' || /(?:\.(?:jpe?g|png|gif|webp|bmp|avif)(?:[?#]|$))|^blob:|photo|image|media|attachment|picture/i.test(href+' '+meta);
-            let smallInlineImage=false;
-            if(tag==='img'&&!sticker){
-                const rect=el.getBoundingClientRect();
-                smallInlineImage=rect.width>0&&rect.height>0&&rect.width<=96&&rect.height<=96;
-            }
-            return {tag,meta,emoji:emoji&&!sticker,smallInlineImage,urls:anchorLooksLikeImage?urls:urls.filter(u=>u!==href)};
-        })""")
-        for item in values:
-            meta=str(item.get('meta') or '')
-            if re.search(r'avatar|userpic|profile|favicon|spacer|blank',meta,re.I): continue
-            if item.get('emoji'): continue
-            if item.get('smallInlineImage'): continue
-            if re.search(r'emoji|animated\s*emoji|эмодзи|emoticon|smiley',meta,re.I) and not re.search(r'sticker|стикер',meta,re.I): continue
-            for url in item.get('urls') or []:
-                url=str(url).strip()
-                if url and url not in seen:
-                    seen.add(url); out.append(url)
-    except Exception as exc:
-        print(f"[{chat_id}] ℹ️ Не удалось повторно получить URL фото из карточки: {exc}")
-    return out
-
 
 def _open_exact_photo_viewer_candidate_urls(
     page, msg: dict, target_url: str, chat_id: int = 0
@@ -9205,35 +9065,6 @@ def parse_max_group_media(
             image_video_fallbacks = []
             # MAX emoji assets are inline glyphs, not standalone photo attachments.
             # Keep Unicode in the message text and omit assets whose glyph MAX hides.
-            # Повторно читаем живую карточку: именно captioned-photo часто получает
-            # настоящий src только после того, как карточка попала в viewport.
-            # Добавляем его как альтернативу той же фотографии, а не как новую:
-            # иначе один снимок мог приходить несколько раз.
-            refreshed_image_urls = [
-                str(value or "").strip()
-                for value in _refresh_card_image_urls(page, msg, chat_id=chat_id)
-                if str(value or "").strip() and str(value or "").strip() not in emoji_image_urls
-            ]
-            if len(image_candidate_groups) == 1:
-                # With one photo in the message, every live URL from this exact
-                # card can only be another rendition of that photo.
-                for url in refreshed_image_urls:
-                    if url not in image_candidate_groups[0]:
-                        image_candidate_groups[0].insert(0, url)
-            elif not image_candidate_groups:
-                # No initial URL was exposed; keep each live-card image isolated
-                # instead of merging several photos into one rendition group.
-                image_candidate_groups.extend([[url] for url in refreshed_image_urls])
-            else:
-                # The refresh helper returns a flat list, so its order cannot
-                # safely identify which attachment owns a new URL in an album.
-                # Keep the original per-image candidates instead of guessing.
-                if refreshed_image_urls:
-                    debug_logger.debug(
-                        "MAX_IMAGE_REFRESH_URLS_SKIPPED chat_id=%s source_id=%s reason=ambiguous_multi_photo_card refreshed=%s groups=%s",
-                        chat_id, msg.get("source_id") or msg.get("idx") or "?",
-                        len(refreshed_image_urls), len(image_candidate_groups),
-                    )
             rich_url_overlaps = {
                 url for group in image_candidate_groups for url in group if url in rich_media_urls
             }
@@ -9327,7 +9158,7 @@ def parse_max_group_media(
                             if not viewer_media or not viewer_media.get("bytes") or viewer_media.get("type") != "image":
                                 continue
                             viewer_visual = _image_visual_hash(bytes(viewer_media.get("bytes") or b""))
-                            if not _similar_visual_image(target_visual, viewer_visual):
+                            if not _same_visual_image(target_visual, viewer_visual):
                                 debug_logger.warning(
                                     "MAX_SCOPED_PHOTO_VIEWER_REJECTED chat_id=%s source_id=%s reason=image_identity_mismatch url=%s",
                                     chat_id, msg.get("source_id") or msg.get("idx") or "?",
