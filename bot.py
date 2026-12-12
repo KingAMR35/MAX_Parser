@@ -247,6 +247,7 @@ try:
 except (TypeError, ValueError):
     MAX_CONCURRENT_CHAT_PARSERS = 2
 PARSER_CYCLE_INTERVAL_SECONDS = 30
+PARSER_WAKE_EVENT = threading.Event()
 try:
     TELEGRAM_MIN_SEND_INTERVAL_SECONDS = max(
         0.05, float(os.getenv("TELEGRAM_MIN_SEND_INTERVAL_SECONDS", "0.1"))
@@ -752,6 +753,7 @@ def _record_parser_sent_post(
         # storage/display, while index-only MAX rows need their complete
         # signature to distinguish them from neighboring rows.
         "reparse_token": get_message_reparse_token(post),
+        "reparse_tokens": get_message_reparse_tokens(post),
         "emoji_text": "".join(str(value) for value in (post.get("emoji_texts") or []))[:2000],
         "media_details": media_details[:20],
         "poll": dict(post.get("poll") or {}) if isinstance(post.get("poll"), dict) else None,
@@ -829,6 +831,7 @@ def _mark_parser_record_captioned(record_id: str, post: dict):
             updated["preview"] = preview or updated.get("preview") or "Медиа или вложение"
             updated["full_text"] = str(post.get("text") or "")[:4000]
             updated["reparse_token"] = get_message_reparse_token(post)
+            updated["reparse_tokens"] = get_message_reparse_tokens(post)
             updated["emoji_text"] = "".join(str(value) for value in (post.get("emoji_texts") or []))[:2000]
             updated["name"] = str(post.get("name") or updated.get("name") or "")[:100]
             updated["date"] = str(post.get("date") or updated.get("date") or "")[:32]
@@ -863,6 +866,7 @@ def _mark_parser_record_text_sent(record_id: str, post: dict, message_ids):
             updated["preview"] = preview or updated.get("preview") or "Медиа или вложение"
             updated["full_text"] = str(post.get("text") or "")[:4000]
             updated["reparse_token"] = get_message_reparse_token(post)
+            updated["reparse_tokens"] = get_message_reparse_tokens(post)
             updated["emoji_text"] = "".join(str(value) for value in (post.get("emoji_texts") or []))[:2000]
             _sent_parser_messages[index] = updated
             _save_sent_parser_messages_locked()
@@ -1405,7 +1409,12 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
             continue
         _normalize_inline_video_media(media, post)
         is_poll_image = bool(post.get("poll")) and media.get("type") == "image"
-        if media.get("type") in {"image", "video_note"} and not is_poll_image and _media_already_sent(media, chat_id):
+        if (
+            media.get("type") in {"image", "video_note"}
+            and not is_poll_image
+            and not (ctx is not None and ctx.get("force_reparse"))
+            and _media_already_sent(media, chat_id)
+        ):
             if ctx is not None:
                 ctx["suppressed_media"] += 1
             debug_logger.info(
@@ -1710,7 +1719,9 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
     if caption_pending:
         _telegram_call(bot.send_message,destination_chat_id,msg_text,**NO_PREVIEW)
 
-def _send_post(chat_id: int, post: dict, destination_chat_id=None) -> tuple[bool, int | None]:
+def _send_post(
+    chat_id: int, post: dict, destination_chat_id=None, force_reparse=False
+) -> tuple[bool, int | None]:
     destination_chat_id = int(destination_chat_id or chat_id)
     post_id = str(post.get("source_id") or post.get("idx") or "?")
     button_chat = get_chat_by_id(int(chat_id))
@@ -1732,6 +1743,7 @@ def _send_post(chat_id: int, post: dict, destination_chat_id=None) -> tuple[bool
         "caption_sent": False,
         "text_sent": False,
         "upload_files": [],
+        "force_reparse": bool(force_reparse),
     }
     previous = getattr(_send_context, "current", None)
     _send_context.current = context
@@ -2085,11 +2097,12 @@ def _process_posts(
             continue
         cycle_ids.add(cycle_key)
 
+        force_reparse_send = is_message_reparse_requested(post, chat_id)
         force_poll_send = False
         if post.get("poll"):
             poll_state = _get_poll_delivery_state(chat_id, post)
             if _poll_is_closed(post):
-                if poll_state.get("final_sent"):
+                if poll_state.get("final_sent") and not force_reparse_send:
                     _cleanup_post_media(post)
                     _refresh_poll_snapshot(chat_id, post, poll_state, closed=True)
                     skipped_count += 1
@@ -2105,7 +2118,7 @@ def _process_posts(
                     chat_id, source_id or "?",
                     log_preview((post.get("poll") or {}).get("question"), 120),
                 )
-            elif _poll_has_delivery(poll_state):
+            elif _poll_has_delivery(poll_state) and not force_reparse_send:
                 _cleanup_post_media(post)
                 _refresh_poll_snapshot(chat_id, post, poll_state, closed=False)
                 skipped_count += 1
@@ -2118,6 +2131,7 @@ def _process_posts(
 
         if (
             not force_poll_send
+            and not force_reparse_send
             and str(post.get("text") or "").strip()
             and not post.get("location")
             and not (post.get("contact") or {}).get("is_contact")
@@ -2136,7 +2150,11 @@ def _process_posts(
             )
             continue
 
-        if not force_poll_send and not is_new_message(post, chat_id=chat_id):
+        if (
+            not force_poll_send
+            and not force_reparse_send
+            and not is_new_message(post, chat_id=chat_id)
+        ):
             _cleanup_post_media(post)
             skipped_count += 1
             diagnostic_posts.append(_diagnostic_post(post, "skipped", "уже есть в кэше отправленных"))
@@ -2144,7 +2162,10 @@ def _process_posts(
             continue
 
         try:
-            sent, sent_message_id = _send_post(chat_id, post, destination_chat_id)
+            sent, sent_message_id = _send_post(
+                chat_id, post, destination_chat_id,
+                force_reparse=force_reparse_send,
+            )
             if not sent:
                 skipped_count += 1
                 diagnostic_posts.append(_diagnostic_post(post, "skipped", "нет поддерживаемого содержимого"))
@@ -2864,7 +2885,8 @@ def background_parser():
         try:
             active_chats = _get_payable_active_chats()
             if not active_chats:
-                time.sleep(max(1, PARSER_CYCLE_INTERVAL_SECONDS - (time.monotonic() - cycle_started)))
+                PARSER_WAKE_EVENT.wait(max(1, PARSER_CYCLE_INTERVAL_SECONDS - (time.monotonic() - cycle_started)))
+                PARSER_WAKE_EVENT.clear()
                 continue
             print(f"🔄 Начинаю параллельный парсинг {len(active_chats)} чатов...")
             with concurrent.futures.ThreadPoolExecutor(
@@ -2894,11 +2916,13 @@ def background_parser():
                 f"Следующий цикл через {wait_seconds:.1f} сек."
             )
             if wait_seconds:
-                time.sleep(wait_seconds)
+                PARSER_WAKE_EVENT.wait(wait_seconds)
+                PARSER_WAKE_EVENT.clear()
         except Exception as error:
             print(f"❌ Критическая ошибка парсера: {error}")
             _notify_admin_chat_error(None, error, stage="фоновый парсер")
-            time.sleep(max(1, PARSER_CYCLE_INTERVAL_SECONDS - (time.monotonic() - cycle_started)))
+            PARSER_WAKE_EVENT.wait(max(1, PARSER_CYCLE_INTERVAL_SECONDS - (time.monotonic() - cycle_started)))
+            PARSER_WAKE_EVENT.clear()
 
 
 load_message_cache()
@@ -12662,8 +12686,11 @@ def admin_callbacks(call):
         if not reset:
             bot.answer_callback_query(call.id, "Не удалось сбросить кэш этого сообщения", show_alert=True)
         else:
+            PARSER_WAKE_EVENT.set()
             bot.answer_callback_query(
-                call.id, "Кэш сброшен. Сообщение будет обработано в следующем цикле парсинга."
+                call.id,
+                "Запрос принят. Выбранное сообщение будет отправлено повторно в следующем цикле парсинга.",
+                show_alert=True,
             )
         _show_admin_view_record(
             call.message.chat.id, call.message.message_id, record, page=page

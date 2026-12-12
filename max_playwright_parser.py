@@ -44,6 +44,7 @@ recent_post_hashes_by_chat = {}
 message_signatures_by_chat = {}
 message_baseline_by_chat = {}
 forced_reparse_message_ids_by_chat = {}
+ambiguous_forced_reparse_signatures_by_chat = {}
 MESSAGE_CACHE_LOCK = threading.RLock()
 _MAX_HOME_NAVIGATION_LOCK = threading.Lock()
 _MAX_HOME_FAILURE_UNTIL = 0.0
@@ -336,18 +337,42 @@ def _cap_initial_message_batch(messages: list[dict]) -> list[dict]:
     return ordered[-MAX_INITIAL_MESSAGES_TO_DELIVER:]
 
 
-def _forced_reparse_token(message: dict) -> str:
+def _forced_reparse_signature_token(message: dict) -> str:
+    message = message or {}
+    stub = _message_cache_stub(message)
+    has_identity = any((
+        str(stub.get("name") or "").strip().casefold() not in {"", "аноним"},
+        bool(str(stub.get("text") or "").strip()),
+        bool(str(stub.get("time") or "").strip()),
+        bool(str(stub.get("date") or "").strip()),
+        bool(stub.get("special")),
+    ))
+    if not has_identity:
+        return ""
+    signature = _get_post_text_signature(stub)
+    signature_hash = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:24]
+    return f"reparse-v1:sig:{signature_hash}"
+
+
+def _forced_reparse_tokens(message: dict) -> tuple[str, ...]:
     source_id = str((message or {}).get("source_id") or "").strip()
     if not source_id:
-        return ""
+        return ()
     message = message or {}
+    tokens = []
     if not message.get("source_id_is_index"):
-        return f"reparse-v1:id:{source_id}"
-    signature = _get_post_text_signature(_message_cache_stub(message))
-    signature_hash = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:24]
+        tokens.append(f"reparse-v1:id:{source_id}")
+    signature_token = _forced_reparse_signature_token(message)
+    if signature_token:
+        tokens.append(signature_token)
     # data-index can shift when MAX inserts/reorders system rows. Bind the
     # replay to author/text/date/time instead of that unstable position.
-    return f"reparse-v1:sig:{signature_hash}"
+    return tuple(tokens)
+
+
+def _forced_reparse_token(message: dict) -> str:
+    tokens = _forced_reparse_tokens(message)
+    return tokens[0] if tokens else ""
 
 
 def get_message_reparse_token(message: dict) -> str:
@@ -355,16 +380,50 @@ def get_message_reparse_token(message: dict) -> str:
     return _forced_reparse_token(message)
 
 
+def get_message_reparse_tokens(message: dict) -> list[str]:
+    """Return stable ID and content aliases for a replay request."""
+    return list(_forced_reparse_tokens(message))
+
+
+def is_message_reparse_requested(message: dict, chat_id=None) -> bool:
+    """Public check used by delivery code to bypass ordinary duplicate guards."""
+    return _is_forced_reparse_message(message, chat_id)
+
+
 def _is_forced_reparse_message(message: dict, chat_id=None) -> bool:
-    token = _forced_reparse_token(message)
-    if not token:
+    tokens = _forced_reparse_tokens(message)
+    if not tokens:
         return False
     try:
         target_chat_id = int(chat_id if chat_id is not None else (message or {}).get("chat_id") or 0)
     except (TypeError, ValueError):
         return False
     with MESSAGE_CACHE_LOCK:
-        return token in forced_reparse_message_ids_by_chat.get(target_chat_id, set())
+        pending = forced_reparse_message_ids_by_chat.get(target_chat_id, set())
+        if any(token.startswith("reparse-v1:id:") and token in pending for token in tokens):
+            return True
+        ambiguous = ambiguous_forced_reparse_signatures_by_chat.get(target_chat_id, set())
+        return any(
+            token.startswith("reparse-v1:sig:")
+            and token in pending
+            and token not in ambiguous
+            for token in tokens
+        )
+
+
+def _refresh_ambiguous_forced_reparse_signatures(chat_id: int, messages: list[dict]) -> None:
+    """Prevent a content fallback from replaying multiple identical rows."""
+    counts = {}
+    for message in messages or []:
+        token = _forced_reparse_signature_token(message)
+        if token:
+            counts[token] = counts.get(token, 0) + 1
+    with MESSAGE_CACHE_LOCK:
+        pending = forced_reparse_message_ids_by_chat.get(int(chat_id), set())
+        ambiguous_forced_reparse_signatures_by_chat[int(chat_id)] = {
+            token for token, count in counts.items()
+            if count > 1 and token in pending
+        }
 
 
 def _is_older_than_uncached_window(message: dict, now=None, chat_id=None) -> bool:
@@ -2479,10 +2538,12 @@ def cancel_qr_login(login_session):
 def load_message_cache():
     global message_cache_by_chat, message_signatures_by_chat, message_baseline_by_chat
     global forced_reparse_message_ids_by_chat
+    global ambiguous_forced_reparse_signatures_by_chat
     message_cache_by_chat.clear()
     message_signatures_by_chat.clear()
     message_baseline_by_chat.clear()
     forced_reparse_message_ids_by_chat.clear()
+    ambiguous_forced_reparse_signatures_by_chat.clear()
     if os.path.exists(SEEN_MESSAGES_FILE):
         try:
             with open(SEEN_MESSAGES_FILE, "r", encoding="utf-8") as f:
@@ -2986,9 +3047,8 @@ def mark_message_seen(post: dict, chat_id: int = 0) -> None:
             message_cache_by_chat[chat_id].add(legacy_hash)
         source_id = str(post.get("source_id") or "").strip()
         if source_id:
-            forced_reparse_message_ids_by_chat.get(chat_id, set()).discard(
-                _forced_reparse_token(post)
-            )
+            for token in _forced_reparse_tokens(post):
+                forced_reparse_message_ids_by_chat.get(chat_id, set()).discard(token)
             baseline = message_baseline_by_chat.get(chat_id)
             if baseline and baseline.get("initialized") and not post.get("source_id_is_index"):
                 if re.fullmatch(r"-?\d+", source_id):
@@ -3028,20 +3088,29 @@ def remove_message_cache_entry_for_reparse(chat_id: int, record: dict) -> bool:
     }
     stable_key = get_legacy_message_hash(stub)
     target_key = stable_key or get_message_hash(stub)
-    forced_token = str(record.get("reparse_token") or "").strip()
-    if not forced_token.startswith("reparse-v1:"):
-        forced_token = _forced_reparse_token(stub)
-    if not forced_token:
+    forced_tokens = {
+        str(value).strip()
+        for value in (record.get("reparse_tokens") or [])
+        if str(value).strip().startswith("reparse-v1:")
+    }
+    old_token = str(record.get("reparse_token") or "").strip()
+    if old_token.startswith("reparse-v1:"):
+        forced_tokens.add(old_token)
+    # Also add the signature alias. Older sent-record files may have only a
+    # numeric source ID, while the next MAX scan can expose that row as an
+    # index (or vice versa).
+    forced_tokens.update(_forced_reparse_tokens(stub))
+    if not forced_tokens:
         return False
     with MESSAGE_CACHE_LOCK:
         message_cache_by_chat.setdefault(chat_id, set()).discard(target_key)
-        forced_reparse_message_ids_by_chat.setdefault(chat_id, set()).add(forced_token)
+        forced_reparse_message_ids_by_chat.setdefault(chat_id, set()).update(forced_tokens)
         photo_cache_by_chat.setdefault(chat_id, set()).difference_update(media_hashes)
     save_message_cache()
     save_photo_cache()
     debug_logger.info(
-        "MAX_MESSAGE_CACHE_RESET chat_id=%s source_id=%s removed_keys=%s removed_media=%s",
-        chat_id, source_id, int(bool(target_key)), len(media_hashes),
+        "MAX_MESSAGE_CACHE_RESET chat_id=%s source_id=%s replay_tokens=%s removed_keys=%s removed_media=%s",
+        chat_id, source_id, len(forced_tokens), int(bool(target_key)), len(media_hashes),
     )
     return True
 
@@ -3074,6 +3143,7 @@ def clear_chat_cache(chat_id: int):
         message_signatures_by_chat.pop(chat_id, None)
         message_baseline_by_chat.pop(chat_id, None)
         forced_reparse_message_ids_by_chat.pop(chat_id, None)
+        ambiguous_forced_reparse_signatures_by_chat.pop(chat_id, None)
     photo_cache_by_chat.pop(chat_id, None)
     recent_post_hashes_by_chat.pop(chat_id, None)
     save_message_cache()
@@ -3082,11 +3152,13 @@ def clear_chat_cache(chat_id: int):
 def clear_all_caches():
     global message_cache_by_chat, photo_cache_by_chat, message_signatures_by_chat, message_baseline_by_chat
     global forced_reparse_message_ids_by_chat
+    global ambiguous_forced_reparse_signatures_by_chat
     with MESSAGE_CACHE_LOCK:
         message_cache_by_chat.clear()
         message_signatures_by_chat.clear()
         message_baseline_by_chat.clear()
         forced_reparse_message_ids_by_chat.clear()
+        ambiguous_forced_reparse_signatures_by_chat.clear()
     photo_cache_by_chat.clear()
     for filename in [SEEN_MESSAGES_FILE, PHOTO_CACHE_FILE]:
         if os.path.exists(filename):
@@ -8833,6 +8905,24 @@ def parse_max_group_media(
             all_messages and all_messages[0].get("dom_order_descending")
         )
         all_messages = _order_max_messages(all_messages)
+        _refresh_ambiguous_forced_reparse_signatures(chat_id, all_messages)
+        with MESSAGE_CACHE_LOCK:
+            pending_reparse_tokens = set(forced_reparse_message_ids_by_chat.get(chat_id, set()))
+        reparse_match_count = sum(
+            1 for candidate in all_messages
+            if _is_forced_reparse_message(candidate, chat_id)
+        )
+        if pending_reparse_tokens:
+            debug_logger.info(
+                "MAX_REPARSE_REQUEST_SCAN chat_id=%s pending_tokens=%s matching_rows=%s ambiguous_signatures=%s",
+                chat_id, len(pending_reparse_tokens), reparse_match_count,
+                len(ambiguous_forced_reparse_signatures_by_chat.get(chat_id, set())),
+            )
+            if reparse_match_count == 0:
+                debug_logger.warning(
+                    "MAX_REPARSE_REQUEST_UNMATCHED chat_id=%s pending_tokens=%s",
+                    chat_id, len(pending_reparse_tokens),
+                )
         current_generation = str(connection_generation or "").strip()
         baseline_state, generation_changed = _baseline_for_connection_generation(
             message_baseline_by_chat.get(chat_id) or {}, current_generation
