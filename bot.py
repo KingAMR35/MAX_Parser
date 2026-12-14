@@ -4164,6 +4164,10 @@ def _show_admin_view_record(chat_id, message_id, record, page=0):
         and not record.get("is_outgoing")
     ):
         keyboard.add(types.InlineKeyboardButton(
+            "🔄 Заново получить из MAX",
+            callback_data=f"admin_view_refresh_{record.get('record_id')}_{int(page)}",
+        ))
+        keyboard.add(types.InlineKeyboardButton(
             "🔁 Переслать это сообщение ещё раз",
             callback_data=f"admin_view_reparse_{record.get('record_id')}_{int(page)}",
         ))
@@ -12742,6 +12746,68 @@ def admin_callbacks(call):
             return
         _show_admin_view_posts(
             call.message.chat.id, call.message.message_id, source_chat_id, page=page
+        )
+    elif action.startswith("admin_view_refresh_"):
+        if (
+            not call.message
+            or call.message.chat.type != "private"
+            or int(call.message.chat.id) != int(call.from_user.id)
+            or not is_admin(call.from_user.id)
+        ):
+            bot.answer_callback_query(call.id, "Действие доступно только администратору.", show_alert=True)
+            return
+        try:
+            record_id, page_raw = action[len("admin_view_refresh_"):].rsplit("_", 1)
+            page = int(page_raw)
+        except (TypeError, ValueError):
+            bot.answer_callback_query(call.id, "Не удалось определить сообщение", show_alert=True)
+            return
+        record = _find_sent_parser_record(record_id)
+        if (
+            not record
+            or record.get("origin") == "bot"
+            or record.get("is_outgoing")
+            or not record.get("source_id")
+        ):
+            bot.answer_callback_query(call.id, "Исходное сообщение MAX больше не найдено", show_alert=True)
+            return
+        try:
+            queued = remove_message_cache_entry_for_reparse(
+                int(record.get("chat_id") or 0), record,
+            )
+        except Exception as error:
+            queued = False
+            debug_logger.exception(
+                "ADMIN_MAX_MESSAGE_REFRESH_QUEUE_FAILED admin_id=%s record_id=%s",
+                call.from_user.id, record_id,
+            )
+        if not queued:
+            bot.answer_callback_query(
+                call.id,
+                "Не удалось поставить повторный разбор. Для старой записи MAX не сохранились данные источника.",
+                show_alert=True,
+            )
+            return
+        bot.answer_callback_query(call.id, "🔄 Запросил новый разбор из MAX")
+        debug_logger.info(
+            "ADMIN_MAX_MESSAGE_REFRESH_REQUESTED admin_id=%s record_id=%s chat_id=%s source_id=%s",
+            call.from_user.id, record_id, record.get("chat_id"), record.get("source_id"),
+        )
+        try:
+            bot.send_message(
+                call.message.chat.id,
+                "🔄 Запросил повторный разбор выбранного сообщения из MAX. "
+                "Когда парсер снова найдёт его, он отправит обновлённую версию в целевой чат. "
+                "Старая копия останется в истории.",
+                **NO_PREVIEW,
+            )
+        except Exception as error:
+            debug_logger.warning(
+                "ADMIN_MAX_MESSAGE_REFRESH_NOTIFY_FAILED admin_id=%s record_id=%s error_type=%s",
+                call.from_user.id, record_id, type(error).__name__,
+            )
+        _show_admin_view_record(
+            call.message.chat.id, call.message.message_id, record, page=page
         )
     elif action.startswith("admin_view_reparse_"):
         if (

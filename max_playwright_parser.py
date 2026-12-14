@@ -9240,10 +9240,11 @@ def parse_max_group_media(
                 # It can be visibly clearer than the in-chat WebP thumbnail even
                 # when both have the same dimensions and the viewer file is smaller.
                 best_image_rank = (0, 0, 0, 0, 0)
+                best_image_source = "card"
                 candidate_renditions = []
 
                 def consider_image_candidate(img_url, preloaded_media=None, from_viewer=False):
-                    nonlocal best_image, best_image_rank
+                    nonlocal best_image, best_image_rank, best_image_source
                     if img_url in emoji_image_urls:
                         return
                     media = preloaded_media or get_media_bytes(
@@ -9267,11 +9268,13 @@ def parse_max_group_media(
                     if detected_type != "image":
                         return
                     rank = _image_quality_rank(media)
-                    candidate_renditions.append((rank[1], rank[2], len(media.get("bytes") or b"")))
+                    source_name = "viewer" if from_viewer else "card"
+                    candidate_renditions.append((source_name, rank[1], rank[2], len(media.get("bytes") or b"")))
                     selection_rank = (rank[0], rank[1], rank[2], int(from_viewer), rank[3])
                     if best_image is None or selection_rank > best_image_rank:
                         best_image = media
                         best_image_rank = selection_rank
+                        best_image_source = source_name
 
                 # The first available rendition is often a MAX thumbnail. Do not
                 # stop after it reaches an arbitrary size threshold: later URLs
@@ -9288,6 +9291,13 @@ def parse_max_group_media(
                             "MAX_SCOPED_PHOTO_VIEWER_CANDIDATES chat_id=%s source_id=%s count=%s current=%sx%s bytes=%s",
                             chat_id, msg.get("source_id") or msg.get("idx") or "?",
                             len(viewer_urls), best_image_rank[1], best_image_rank[2],
+                            len(best_image.get("bytes") or b""),
+                        )
+                    else:
+                        debug_logger.info(
+                            "MAX_SCOPED_PHOTO_VIEWER_NO_CANDIDATES chat_id=%s source_id=%s current=%sx%s bytes=%s",
+                            chat_id, msg.get("source_id") or msg.get("idx") or "?",
+                            best_image_rank[1], best_image_rank[2],
                             len(best_image.get("bytes") or b""),
                         )
                     try:
@@ -9331,10 +9341,11 @@ def parse_max_group_media(
                     )
                     media_files.append(best_image)
                     debug_logger.info(
-                        "MAX_IMAGE_RENDITION_SELECTED chat_id=%s source_id=%s pixels=%sx%s bytes=%s candidates=%s tried_renditions=%s telegram_upload=photo",
+                        "MAX_IMAGE_RENDITION_SELECTED chat_id=%s source_id=%s pixels=%sx%s bytes=%s selected_from=%s candidates=%s tried_renditions=%s telegram_upload=photo",
                         chat_id, msg.get("source_id") or msg.get("idx") or "?",
                         best_image.get("width"), best_image.get("height"),
-                        len(best_image.get("bytes") or b""), len(candidate_group), candidate_renditions,
+                        len(best_image.get("bytes") or b""), best_image_source,
+                        len(candidate_group), candidate_renditions,
                     )
             for doc in msg.get("documents", []):
                 doc_url = (doc.get("url") or "").strip()
