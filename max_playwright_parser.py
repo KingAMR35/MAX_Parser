@@ -9236,10 +9236,13 @@ def parse_max_group_media(
             non_image_urls = set()
             for candidate_group in image_candidate_groups:
                 best_image = None
-                best_image_rank = (0, 0, 0, 0)
+                # Prefer MAX's own viewer rendition when pixel dimensions tie.
+                # It can be visibly clearer than the in-chat WebP thumbnail even
+                # when both have the same dimensions and the viewer file is smaller.
+                best_image_rank = (0, 0, 0, 0, 0)
                 candidate_renditions = []
 
-                def consider_image_candidate(img_url, preloaded_media=None):
+                def consider_image_candidate(img_url, preloaded_media=None, from_viewer=False):
                     nonlocal best_image, best_image_rank
                     if img_url in emoji_image_urls:
                         return
@@ -9265,25 +9268,27 @@ def parse_max_group_media(
                         return
                     rank = _image_quality_rank(media)
                     candidate_renditions.append((rank[1], rank[2], len(media.get("bytes") or b"")))
-                    if best_image is None or rank > best_image_rank:
+                    selection_rank = (rank[0], rank[1], rank[2], int(from_viewer), rank[3])
+                    if best_image is None or selection_rank > best_image_rank:
                         best_image = media
-                        best_image_rank = rank
+                        best_image_rank = selection_rank
 
                 # The first available rendition is often a MAX thumbnail. Do not
                 # stop after it reaches an arbitrary size threshold: later URLs
                 # from the same exact image can still be sharper or less compressed.
                 for img_url in candidate_group[:16]:
                     consider_image_candidate(img_url)
-                if best_image and max(best_image_rank[1:3]) < 1280:
+                if best_image:
                     target_visual = _image_visual_hash(bytes(best_image.get("bytes") or b""))
                     viewer_urls = _open_exact_photo_viewer_candidate_urls(
                         page, msg, str(best_image.get("url") or ""), chat_id=chat_id,
                     )
                     if viewer_urls:
                         debug_logger.info(
-                            "MAX_SCOPED_PHOTO_VIEWER_CANDIDATES chat_id=%s source_id=%s count=%s thumbnail=%sx%s",
+                            "MAX_SCOPED_PHOTO_VIEWER_CANDIDATES chat_id=%s source_id=%s count=%s current=%sx%s bytes=%s",
                             chat_id, msg.get("source_id") or msg.get("idx") or "?",
                             len(viewer_urls), best_image_rank[1], best_image_rank[2],
+                            len(best_image.get("bytes") or b""),
                         )
                     try:
                         for viewer_url in viewer_urls[:8]:
@@ -9304,7 +9309,9 @@ def parse_max_group_media(
                                 )
                                 continue
                             candidate_group.append(viewer_url)
-                            consider_image_candidate(viewer_url, preloaded_media=viewer_media)
+                            consider_image_candidate(
+                                viewer_url, preloaded_media=viewer_media, from_viewer=True,
+                            )
                     finally:
                         if viewer_urls:
                             try:
