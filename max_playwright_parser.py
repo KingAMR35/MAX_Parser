@@ -15,6 +15,7 @@ import queue
 import threading
 import traceback
 import tempfile
+import unicodedata
 import zipfile
 from datetime import datetime, timedelta
 from typing import List, Dict, Union
@@ -43,6 +44,7 @@ photo_cache_by_chat = {}
 recent_post_hashes_by_chat = {}
 message_signatures_by_chat = {}
 message_baseline_by_chat = {}
+outbound_posts_by_chat = {}
 forced_reparse_message_ids_by_chat = {}
 ambiguous_forced_reparse_signatures_by_chat = {}
 MESSAGE_CACHE_LOCK = threading.RLock()
@@ -471,7 +473,20 @@ def _message_baseline_identity(message: dict) -> str:
     source_id = str((message or {}).get("source_id") or "").strip()
     if source_id and not (message or {}).get("source_id_is_index"):
         return f"id:{source_id}"
-    return f"sig:{_get_post_text_signature(_message_cache_stub(message or {}))}"
+    media_urls = []
+    for group in (message.get("image_url_candidates") or []):
+        if isinstance(group, list) and group:
+            media_urls.append(str(group[0] or ""))
+    if not media_urls:
+        media_urls.extend(str(url) for url in (message.get("images") or []) if url)
+    for item in (message.get("documents") or []) + (message.get("attachments") or []):
+        if isinstance(item, dict) and item.get("url"):
+            media_urls.append(str(item["url"]))
+    if media_urls:
+        metadata = _delivery_row_metadata(message)
+        value = metadata + "|" + normalize_for_hash(message.get("text") or "") + "|" + "|".join(sorted(set(media_urls)))
+        return "row-media:" + hashlib.sha256(value.encode()).hexdigest()
+    return f"sig:{_get_post_text_signature(message or {})}"
 
 
 def _build_message_baseline(messages: list[dict], initial_candidates: list[dict]) -> dict:
@@ -515,19 +530,20 @@ def _message_is_before_initial_boundary(message: dict, baseline: dict, chat_id=N
         return False
     identity = _message_baseline_identity(message)
     initial_keys = set(baseline.get("initial_keys") or [])
-    if identity in initial_keys:
+    has_index_identity = bool(message.get("source_id_is_index"))
+    # An attachment-only row has no unique text signature. Its position can
+    # also be reused when MAX virtualizes the list.
+    usable_identity = (
+        not has_index_identity or _has_media_independent_content(message)
+        or identity.startswith("row-media:")
+    )
+    if usable_identity and identity in initial_keys:
         return False
+    if usable_identity and identity in set(baseline.get("older_keys") or []):
+        return True
 
     source_id = str(message.get("source_id") or "").strip()
     high_water_id = baseline.get("high_water_id")
-    if source_id and not message.get("source_id_is_index") and high_water_id is not None:
-        try:
-            # Stable MAX IDs are a stronger ordering signal than the displayed
-            # date: a stale row can inherit a nearby/today date in the DOM.
-            return int(source_id) <= int(high_water_id)
-        except (TypeError, ValueError):
-            pass
-
     boundary_text = str(baseline.get("boundary_datetime") or "").strip()
     if boundary_text:
         try:
@@ -538,11 +554,17 @@ def _message_is_before_initial_boundary(message: dict, baseline: dict, chat_id=N
                     return True
                 if message_datetime > boundary_datetime:
                     return False
+                # MAX timestamps have minute precision. A newly arrived row in
+                # the boundary minute must reach the duplicate cache check.
+                return False
         except (TypeError, ValueError):
             pass
 
-    if identity in set(baseline.get("older_keys") or []):
-        return True
+    if source_id and not message.get("source_id_is_index") and high_water_id is not None:
+        try:
+            return int(source_id) <= int(high_water_id)
+        except (TypeError, ValueError):
+            pass
     return False
 
 
@@ -580,7 +602,10 @@ def _collapse_duplicate_index_rows(messages: list[dict]) -> list[dict]:
                 previous_text = normalize_for_hash(previous.get("text") or "")
                 if len(previous_text) < 120:
                     continue
-                if SequenceMatcher(None, previous_text.casefold(), text.casefold()).ratio() >= 0.92:
+                previous_folded, current_folded = previous_text.casefold(), text.casefold()
+                truncated = any(value.endswith(("…", "...")) for value in (previous_folded, current_folded))
+                if (previous_folded == current_folded or
+                        (truncated and SequenceMatcher(None, previous_folded, current_folded).ratio() >= 0.92)):
                     duplicate_index = index
                     break
             if duplicate_index is not None:
@@ -2542,6 +2567,7 @@ def load_message_cache():
     message_cache_by_chat.clear()
     message_signatures_by_chat.clear()
     message_baseline_by_chat.clear()
+    outbound_posts_by_chat.clear()
     forced_reparse_message_ids_by_chat.clear()
     ambiguous_forced_reparse_signatures_by_chat.clear()
     if os.path.exists(SEEN_MESSAGES_FILE):
@@ -2556,6 +2582,9 @@ def load_message_cache():
                 for chat_id_str, baseline in data.get('baseline_by_chat', {}).items():
                     if isinstance(baseline, dict) and baseline.get("initialized"):
                         message_baseline_by_chat[int(chat_id_str)] = baseline
+                for chat_id_str, markers in data.get('outbound_posts_by_chat', {}).items():
+                    if isinstance(markers, list):
+                        outbound_posts_by_chat[int(chat_id_str)] = markers
                 for chat_id_str, source_ids in data.get('forced_reparse_by_chat', {}).items():
                     forced_reparse_message_ids_by_chat[int(chat_id_str)] = {
                         str(source_id) for source_id in source_ids
@@ -2573,6 +2602,7 @@ def save_message_cache():
                 'by_chat': {str(k): list(v) for k, v in message_cache_by_chat.items()},
                 'signatures_by_chat': {str(k): list(v) for k, v in message_signatures_by_chat.items()},
                 'baseline_by_chat': {str(k): v for k, v in message_baseline_by_chat.items()},
+                'outbound_posts_by_chat': {str(k): v for k, v in outbound_posts_by_chat.items() if v},
                 'forced_reparse_by_chat': {
                     str(k): sorted(v) for k, v in forced_reparse_message_ids_by_chat.items() if v
                 },
@@ -2672,6 +2702,193 @@ def _get_authorless_text_signature(post: dict) -> str:
     anonymous_post = dict(post or {})
     anonymous_post["name"] = ""
     return "authorless-text:" + _get_post_text_signature(anonymous_post)
+
+
+def _delivery_row_metadata(post: dict) -> str:
+    """Normalize the parts of a MAX row that survive DOM reindexing."""
+    date = str(post.get("date") or "").strip()
+    time_text = str(post.get("time") or "").strip().upper().replace(".", "")
+    for fmt in ("%I:%M %p", "%I:%M%p", "%H:%M"):
+        try:
+            time_text = datetime.strptime(time_text, fmt).strftime("%H:%M")
+            break
+        except ValueError:
+            pass
+    name = normalize_for_hash(post.get("name") or "").casefold()
+    return "|".join((name, date, time_text))
+
+
+def _cached_row_url_key(post: dict) -> str:
+    """Use a media URL only together with the row's timestamp and content."""
+    if not post.get("source_id_is_index") or not post.get("date") or not post.get("time") or post.get("poll"):
+        return ""
+    identity = str(post.get("row_identity") or "") or _message_baseline_identity(post)
+    if not identity.startswith("row-media:"):
+        return ""
+    return "delivery-v2:" + identity
+
+
+def _delivery_row_keys(post: dict) -> set[str]:
+    """Content keys for rows whose MAX IDs are absent or recycled."""
+    if not str(post.get("date") or "").strip() or not str(post.get("time") or "").strip():
+        return set()
+    metadata = _delivery_row_metadata(post)
+    row_key = _cached_row_url_key(post)
+    keys = {row_key} if row_key else set()
+    text = normalize_for_hash(post.get("text") or "")
+    # Poll results can change after delivery and have their own update logic.
+    media_files = [item for item in (post.get("media_files") or []) if isinstance(item, dict)]
+    if text and not media_files and not post.get("poll"):
+        value = f"{metadata}|{unicodedata.normalize('NFKC', text)}"
+        keys.add("delivery-v2:text:" + hashlib.sha256(value.encode()).hexdigest())
+    media_keys = []
+    visual_keys = []
+    color_keys = []
+    for media in media_files:
+        visual = media.get("visual_hash")
+        if not visual:
+            data = media.get("bytes")
+            if isinstance(data, (bytes, bytearray)) and media.get("type") == "image":
+                value = _image_visual_hash(bytes(data))
+                visual = _visual_cache_key(value) if value else ""
+        parsed_visual = _parse_visual_cache_key(visual)
+        if parsed_visual:
+            visual_keys.append(parsed_visual)
+            color = str(media.get("visual_color") or "")
+            if not color and isinstance(media.get("bytes"), (bytes, bytearray)):
+                color = _image_color_key(bytes(media["bytes"]))
+            color_keys.append(color)
+        media_hash = str(media.get("dedupe_hash") or media.get("hash") or "").strip()
+        if media_hash:
+            media_keys.append(media_hash)
+    # A multi-photo post must match as a whole. A shared attachment alone is
+    # insufficient evidence that two different posts are duplicates.
+    if media_files and len(media_keys) == len(media_files):
+        value = f"{metadata}|{text}|" + "|".join(sorted(media_keys))
+        keys.add("delivery-v2:media:" + hashlib.sha256(value.encode()).hexdigest())
+    if len(media_files) == 1 and len(visual_keys) == 1 and color_keys and color_keys[0]:
+        meta_hash = hashlib.sha256(f"{metadata}|{text}".encode()).hexdigest()[:24]
+        aspect, bits = visual_keys[0]
+        keys.add(f"delivery-v3:visual:{meta_hash}:{aspect:.4f}:{bits:016x}:{color_keys[0]}")
+    return keys
+
+
+def _matches_delivery_row(post: dict, known: set) -> bool:
+    keys = _delivery_row_keys(post)
+    if keys.intersection(known):
+        return True
+    for key in keys:
+        if not key.startswith("delivery-v3:visual:"):
+            continue
+        try:
+            _, _, metadata, aspect, bits, color = key.split(":")
+            current = (float(aspect), int(bits, 16))
+        except (ValueError, TypeError):
+            continue
+        prefix = f"delivery-v3:visual:{metadata}:"
+        for old in known:
+            if not isinstance(old, str) or not old.startswith(prefix):
+                continue
+            try:
+                old_aspect, old_bits, old_color = old[len(prefix):].split(":")
+                if (_same_visual_image(current, (float(old_aspect), int(old_bits, 16)))
+                        and _similar_image_colors(color, old_color)):
+                    return True
+            except (TypeError, ValueError):
+                continue
+    return False
+
+
+def _outbound_text_key(text: str) -> str:
+    normalized = " ".join(unicodedata.normalize("NFKC", str(text or "")).split()).casefold()
+    return hashlib.sha256(normalized.encode()).hexdigest() if normalized else ""
+
+
+def _stable_content_binding(post: dict) -> str:
+    source_id = str(post.get("source_id") or "").strip()
+    if not source_id or post.get("source_id_is_index") or post.get("poll"):
+        return ""
+    digest = hashlib.sha256(_get_post_text_signature(post).encode()).hexdigest()[:24]
+    return f"delivery-v3:binding:{digest}:{source_id}"
+
+
+def max_outbound_photo_fingerprints(media) -> list[str]:
+    """Fingerprint uploaded photos so MAX's recompressed echo can be recognized."""
+    items = media if isinstance(media, (list, tuple)) else [media]
+    result = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("kind") != "photo":
+            continue
+        data = item.get("bytes")
+        if isinstance(data, (bytes, bytearray)):
+            visual = _image_visual_hash(bytes(data))
+            if visual:
+                result.append(_visual_cache_key(visual))
+    return result
+
+
+def remember_max_outbound_post(chat_id: int, text: str, source_id=None, visuals=None) -> None:
+    """Remember Telegram-to-MAX sends for button placement."""
+    key = _outbound_text_key(text)
+    source_id = str(source_id or "").strip()
+    visuals = list(visuals or [])
+    if not key and not source_id and not visuals:
+        return
+    now = time.time()
+    with MESSAGE_CACHE_LOCK:
+        entries = outbound_posts_by_chat.setdefault(int(chat_id), [])
+        entries[:] = [entry for entry in entries if now - float(entry.get("at") or 0) < 172800]
+        existing = next((entry for entry in reversed(entries)
+                         if entry.get("text") == key and entry.get("id") == source_id
+                         and entry.get("visuals", []) == visuals), None)
+        if existing:
+            existing["at"] = now
+        else:
+            entries.append({"text": key, "id": source_id, "visuals": visuals, "at": now})
+        del entries[:-500]
+    save_message_cache()
+
+
+def is_max_outbound_post(post: dict, chat_id: int) -> bool:
+    """Identify a sent echo without treating unrelated incoming messages as ours."""
+    source_id = str(post.get("source_id") or "").strip()
+    text = str(post.get("text") or "").strip()
+    name = str(post.get("name") or "").strip()
+    text_keys = {_outbound_text_key(text)}
+    if name and text:
+        text_keys.add(_outbound_text_key(f"{name} пишет:\n\n{text}"))
+        text_keys.add(_outbound_text_key(f"{name}\n\n{text}"))
+    text_keys.discard("")
+    visuals = [
+        _parse_visual_cache_key(item.get("visual_hash"))
+        for item in post.get("media_files") or [] if isinstance(item, dict) and item.get("type") == "image"
+    ]
+    visuals.extend(_parse_visual_cache_key(value) for value in post.get("media_visual_hashes") or [])
+    outgoing = bool(post.get("is_outgoing"))
+    now = time.time()
+    message_time = _message_datetime(post)
+    try:
+        message_timestamp = message_time.replace(tzinfo=ZoneInfo(MAX_TIMEZONE_ID)).timestamp() if message_time else None
+    except (ValueError, OverflowError, OSError):
+        message_timestamp = None
+    with MESSAGE_CACHE_LOCK:
+        entries = outbound_posts_by_chat.get(int(chat_id), [])
+        for entry in entries:
+            age = now - float(entry.get("at") or 0)
+            if age < 0 or age >= 172800:
+                continue
+            same_id = bool(source_id and not post.get("source_id_is_index") and entry.get("id") == source_id)
+            same_text = bool(entry.get("text") and entry.get("text") in text_keys)
+            same_photo = bool(visuals and entry.get("visuals")) and any(
+                _similar_visual_image(current, _parse_visual_cache_key(old))
+                for current in visuals for old in entry.get("visuals") or []
+            )
+            # MAX may render the echo after a long queue. Match the timestamp
+            # as well as the content when direction is unavailable.
+            same_time = bool(message_timestamp and abs(message_timestamp - float(entry.get("at") or 0)) <= 180)
+            if same_id or ((same_text or same_photo) and (outgoing or same_time or age < 120)):
+                return True
+    return False
 
 def get_message_hash(post: dict) -> str:
     """Primary duplicate key: message content, never data-index/date-of-today."""
@@ -2786,6 +3003,9 @@ def _message_cache_stub(msg: dict) -> dict:
     return {
         "source_id": msg.get("source_id", ""),
         "source_id_is_index": bool(msg.get("source_id_is_index")),
+        "row_identity": msg.get("row_identity") or (
+            _message_baseline_identity(msg) if msg.get("source_id_is_index") else ""
+        ),
         "idx": msg.get("idx"),
         "name": msg.get("name", "Аноним"),
         "text": msg.get("text", ""),
@@ -2799,8 +3019,31 @@ def _message_cache_stub(msg: dict) -> dict:
     }
 
 
-def _message_can_be_prefiltered(msg: dict) -> bool:
+def _message_can_be_prefiltered(msg: dict, chat_id: int = 0) -> bool:
     """Do not fetch attachments for rows whose identity is already reliable."""
+    if any(
+        msg.get(key) for key in (
+            "images", "image_url_candidates", "documents", "attachments", "photo_visual_hint",
+            "voice_hint", "video_note_hint", "sticker_hint", "animated_emoji_hint",
+        )
+    ):
+        # A previously delivered row can be recognized by its URL identity plus
+        # author, caption and timestamp, without downloading the photo again.
+        if msg.get("source_id_is_index"):
+            try:
+                key = _cached_row_url_key(msg)
+                if key and key in message_cache_by_chat.get(chat_id, set()):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        elif not msg.get("poll"):
+            try:
+                key = get_legacy_message_hash(msg)
+                if key and key in message_cache_by_chat.get(chat_id, set()):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
     if _has_media_independent_content(_message_cache_stub(msg)):
         return True
     source_id = str(msg.get("source_id") or "").strip()
@@ -2864,6 +3107,28 @@ def _image_visual_hash(data: bytes):
         return None
 
 
+def _image_color_key(data: bytes) -> str:
+    """Keep a small color signature alongside the grayscale image hash."""
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(data)) as source:
+            sample = ImageOps.exif_transpose(source).convert("RGB").resize((4, 4), Image.Resampling.LANCZOS)
+            return bytes(sample.tobytes()).hex()
+    except Exception:
+        return ""
+
+
+def _similar_image_colors(first: str, second: str) -> bool:
+    try:
+        left, right = bytes.fromhex(first), bytes.fromhex(second)
+        if len(left) != 48 or len(right) != 48:
+            return False
+        differences = [abs(a - b) for a, b in zip(left, right)]
+        return sum(differences) / len(differences) <= 12 and max(differences) <= 48
+    except (TypeError, ValueError):
+        return False
+
+
 def _same_visual_image(first, second) -> bool:
     if not first or not second or abs(first[0] - second[0]) > 0.06:
         return False
@@ -2873,6 +3138,51 @@ def _similar_visual_image(first, second) -> bool:
     if not first or not second or abs(first[0] - second[0]) > 0.06:
         return False
     return (first[1] ^ second[1]).bit_count() <= 4
+
+
+def _same_photo_rendition(first: bytes, second: bytes) -> bool:
+    """Compare resized renditions without relying on JPEG/WebP byte hashes."""
+    try:
+        from PIL import Image, ImageChops, ImageOps, ImageStat
+
+        def load(data):
+            with Image.open(io.BytesIO(data)) as source:
+                image = ImageOps.exif_transpose(source).convert("RGB")
+                image.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                return image
+
+        first_image, second_image = load(first), load(second)
+        first_aspect = first_image.width / max(1, first_image.height)
+        second_aspect = second_image.width / max(1, second_image.height)
+        pairs = [(first_image, second_image)]
+        if abs(first_aspect - second_aspect) > max(first_aspect, second_aspect) * 0.02:
+            # MAX may crop the in-chat thumbnail to fit its tile. Compare the
+            # centered crop as well, while retaining the full original to send.
+            def center_crop(image, aspect):
+                width, height = image.size
+                crop_width = min(width, round(height * aspect))
+                crop_height = min(height, round(width / aspect))
+                left, top = (width - crop_width) // 2, (height - crop_height) // 2
+                return image.crop((left, top, left + crop_width, top + crop_height))
+
+            if max(first_aspect, second_aspect) / min(first_aspect, second_aspect) > 2.5:
+                return False
+            pairs.append((center_crop(first_image, second_aspect), second_image))
+            pairs.append((first_image, center_crop(second_image, first_aspect)))
+        for left, right in pairs:
+            difference = ImageChops.difference(
+                left.resize((48, 48), Image.Resampling.LANCZOS),
+                right.resize((48, 48), Image.Resampling.LANCZOS),
+            )
+            means = ImageStat.Stat(difference).mean
+            histogram = difference.histogram()
+            large = sum(sum(histogram[channel * 256 + 48:(channel + 1) * 256]) for channel in range(3))
+            if sum(means) / 3 <= 12 and large / (48 * 48 * 3) <= 0.06:
+                return True
+        return False
+    except Exception:
+        return False
+
 
 def _visual_cache_key(visual) -> str:
     return f"visual:{visual[0]:.4f}:{visual[1]:016x}"
@@ -2894,6 +3204,13 @@ def is_new_message(post: dict, chat_id: int = 0) -> bool:
         return True
     cache = message_cache_by_chat.get(chat_id, set())
     source_id = str(post.get("source_id") or "").strip()
+    index_with_media = bool(post.get("source_id_is_index") and post.get("media_files"))
+    if post.get("source_id_is_index"):
+        # Virtualized row positions and image URLs can change between scans.
+        # Compare the message's content and timestamp before using legacy keys.
+        row_key = _cached_row_url_key(post)
+        if (row_key and row_key in cache) or _matches_delivery_row(post, cache):
+            return False
     if source_id and not post.get("source_id_is_index"):
         # Prefer a previously cached stable id, but do not treat an unfamiliar
         # id as proof that a post is new. MAX can expose a different DOM id after
@@ -2902,12 +3219,41 @@ def is_new_message(post: dict, chat_id: int = 0) -> bool:
         # the content signatures below so that such cached history is suppressed.
         stable_id_hash = get_legacy_message_hash(post)
         if stable_id_hash and stable_id_hash in cache:
+            binding = _stable_content_binding(post)
+            if binding and binding not in cache:
+                cache.add(binding)
+                save_message_cache()
             return False
+        binding = _stable_content_binding(post)
+        if binding:
+            prefix = binding.rsplit(":", 1)[0] + ":"
+            # Two real MAX IDs can carry identical text in the same minute.
+            if any(key.startswith(prefix) and key != binding for key in cache):
+                return True
     signature = _get_post_content_signature(post)
     known_signatures = message_signatures_by_chat.get(chat_id, set())
     if signature and signature in known_signatures:
+        # Upgrade an old exact match while its original bytes are available.
+        # Future scans can then recognize another rendition of the same photo.
+        if post.get("source_id_is_index") and not _delivery_row_keys(post).issubset(cache):
+            mark_message_seen(post, chat_id=chat_id)
+            save_message_cache()
         return False
-    if not normalize_for_hash(post.get("name", "")):
+    # Some older caches stored visual hashes separately. Require both the
+    # message signature and a matching photo before upgrading those entries.
+    media = post.get("media_files") or []
+    if index_with_media and len(media) == 1 and media[0].get("type") == "image" and not post.get("poll"):
+        visual = _parse_visual_cache_key(media[0].get("visual_hash"))
+        prefix = _get_post_text_signature(post) + "|"
+        if (visual and post.get("date") and post.get("time")
+                and any(isinstance(sig, str) and sig.startswith(prefix) and len(sig) > len(prefix)
+                        for sig in known_signatures)
+                and any(_same_visual_image(visual, _parse_visual_cache_key(old))
+                        for old in photo_cache_by_chat.get(chat_id, ()))):
+            mark_message_seen(post, chat_id=chat_id)
+            save_message_cache()
+            return False
+    if normalize_for_hash(post.get("name", "")).casefold() in {"", "аноним"}:
         authorless_signature = _get_authorless_post_signature(post)
         authorless_text_signature = _get_authorless_text_signature(post)
         if (
@@ -2919,13 +3265,13 @@ def is_new_message(post: dict, chat_id: int = 0) -> bool:
         ):
             return False
     text_signature = _get_post_text_signature(post)
-    if _has_media_independent_content(post) and text_signature and text_signature in known_signatures:
+    if not index_with_media and _has_media_independent_content(post) and text_signature and text_signature in known_signatures:
         mark_message_seen(post, chat_id=chat_id)
         return False
     # Старые версии добавляли к подписи фотографии/видео. Ищем историческую
     # подпись с той же текстовой частью, чтобы обновившиеся вложения не создавали
     # новое сообщение. После совпадения записываем новый стабильный ключ.
-    if _has_media_independent_content(post) and text_signature and any(
+    if not index_with_media and _has_media_independent_content(post) and text_signature and any(
         cached_signature.startswith(text_signature + "|")
         for cached_signature in known_signatures
         if isinstance(cached_signature, str)
@@ -2938,9 +3284,12 @@ def is_new_message(post: dict, chat_id: int = 0) -> bool:
     if msg_hash in cache:
         if poll and signature and signature not in known_signatures:
             return True
+        if post.get("source_id_is_index") and not _delivery_row_keys(post).issubset(cache):
+            mark_message_seen(post, chat_id=chat_id)
+            save_message_cache()
         return False
     text_hash = get_text_message_hash(post)
-    if text_hash and text_hash in cache:
+    if not index_with_media and text_hash and text_hash in cache:
         if poll and signature and signature not in known_signatures:
             return True
         return False
@@ -3025,6 +3374,10 @@ def mark_message_seen(post: dict, chat_id: int = 0) -> None:
     with MESSAGE_CACHE_LOCK:
         if chat_id not in message_cache_by_chat:
             message_cache_by_chat[chat_id] = set()
+        message_cache_by_chat[chat_id].update(_delivery_row_keys(post))
+        binding = _stable_content_binding(post)
+        if binding:
+            message_cache_by_chat[chat_id].add(binding)
         if chat_id not in message_signatures_by_chat:
             message_signatures_by_chat[chat_id] = set()
         signature = _get_post_content_signature(post)
@@ -3049,16 +3402,8 @@ def mark_message_seen(post: dict, chat_id: int = 0) -> None:
         if source_id:
             for token in _forced_reparse_tokens(post):
                 forced_reparse_message_ids_by_chat.get(chat_id, set()).discard(token)
-            baseline = message_baseline_by_chat.get(chat_id)
-            if baseline and baseline.get("initialized") and not post.get("source_id_is_index"):
-                if re.fullmatch(r"-?\d+", source_id):
-                    try:
-                        current_high_water = baseline.get("high_water_id")
-                        source_numeric = int(source_id)
-                        if current_high_water is None or source_numeric > int(current_high_water):
-                            baseline["high_water_id"] = source_numeric
-                    except (TypeError, ValueError, OverflowError):
-                        pass
+            # The initial boundary must stay fixed. Advancing it after a later
+            # successful delivery would discard an earlier failed message.
 
 
 def remove_message_cache_entry_for_reparse(chat_id: int, record: dict) -> bool:
@@ -3485,6 +3830,25 @@ def _image_quality_rank(media: dict) -> tuple[int, int, int, int]:
     except Exception:
         pass
     return (int(width) * int(height), int(width), int(height), len(data))
+
+
+def _image_detail_score(data: bytes) -> float:
+    """Estimate visible edge detail at a common display size for equal-size images."""
+    try:
+        from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
+        with Image.open(io.BytesIO(data)) as source:
+            image = ImageOps.exif_transpose(source).convert("L")
+            image.thumbnail((256, 256), Image.Resampling.LANCZOS)
+            image = image.filter(ImageFilter.GaussianBlur(0.65))
+        if image.width < 3 or image.height < 3:
+            return 0.0
+        w, h = image.size
+        origin = image.crop((0, 0, w - 1, h - 1))
+        horizontal = ImageChops.difference(origin, image.crop((1, 0, w, h - 1)))
+        vertical = ImageChops.difference(origin, image.crop((0, 1, w - 1, h)))
+        return (ImageStat.Stat(horizontal).mean[0] + ImageStat.Stat(vertical).mean[0]) / 2
+    except Exception:
+        return 0.0
 
 def is_human_message(msg: dict) -> bool:
     """Принимает любой реальный тип сообщения MAX, включая сообщения без текста."""
@@ -5189,6 +5553,46 @@ def _open_exact_photo_viewer_candidate_urls(
             except Exception:
                 pass
         return []
+
+
+def _download_open_photo_original(page, target_data: bytes, chat_id: int, source_id) -> dict | None:
+    """Use the open viewer's own download button only for a matching image."""
+    try:
+        # Restrict the action to one visible viewer, never a chat/file button.
+        controls = page.locator(
+            '[role="dialog"] button, [aria-modal="true"] button, '
+            '[class*="lightbox" i] button, [class*="image-viewer" i] button, '
+            '[class*="photo-viewer" i] button, [class*="media-viewer" i] button'
+        )
+        matches = controls.evaluate_all(r"""buttons => buttons.map((el, index) => {
+            const r=el.getBoundingClientRect(), s=getComputedStyle(el);
+            const label=[el.getAttribute('aria-label'),el.title,el.getAttribute('data-testid'),el.innerText]
+                .filter(Boolean).join(' ');
+            return {index, ok:r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'&&
+                !el.disabled&&/download|скачать|сохранить оригинал/i.test(label)};
+        }).filter(x=>x.ok).map(x=>x.index)""")
+        if len(matches) != 1 or not target_data:
+            return None
+        with page.expect_download(timeout=4000) as pending:
+            controls.nth(matches[0]).click(timeout=1500)
+        download = pending.value
+        path = download.path()
+        if not path or os.path.getsize(path) > MAX_MEDIA_DOWNLOAD_BYTES:
+            return None
+        with open(path, "rb") as source:
+            data = source.read(MAX_MEDIA_DOWNLOAD_BYTES + 1)
+        if len(data) > MAX_MEDIA_DOWNLOAD_BYTES or not _looks_like_image(data):
+            return None
+        if not _same_photo_rendition(target_data, data):
+            debug_logger.warning("MAX_PHOTO_DOWNLOAD_IDENTITY_MISMATCH chat_id=%s source_id=%s", chat_id, source_id)
+            return None
+        return {"bytes": data, "type": "image", "hash": get_media_hash(data=data),
+                "filename": _media_filename(download.suggested_filename, "", "", data, "image"),
+                "content_type": ""}
+    except Exception as exc:
+        debug_logger.debug("MAX_PHOTO_DOWNLOAD_UNAVAILABLE chat_id=%s source_id=%s error_type=%s",
+                           chat_id, source_id, type(exc).__name__)
+        return None
 
 
 def _warmup_captioned_photo_card(page, msg: dict, chat_id: int = 0) -> None:
@@ -7597,7 +8001,10 @@ def parse_max_group_media(
                             if (!urls.has(item.url)) { urls.add(item.url); unique.push(item.url); }
                             if (unique.length >= 16) break;
                         }
-                        return unique;
+                        // The visible image anchors the identity of this group.
+                        // Other URLs are accepted only after comparing their pixels.
+                        const visible = validUrl(img.currentSrc) || validUrl(safeAttr(img, "src"));
+                        return visible ? [visible, ...unique.filter(url => url !== visible)].slice(0, 16) : unique;
                     }
                     try {
                         row.querySelectorAll("img").forEach(img => {
@@ -8467,8 +8874,7 @@ def parse_max_group_media(
                                 source_id: String(sourceId),
                                 source_id_is_index: !Boolean(
                                     safeAttr(row, "data-message-id") ||
-                                    safeAttr(row, "data-mid") ||
-                                    safeAttr(row, "data-id")
+                                    safeAttr(row, "data-mid")
                                 ),
                                 is_system_event: true,
                                 name: "",
@@ -8514,10 +8920,10 @@ def parse_max_group_media(
                         const leftInChatPane = composerRect
                             ? (bubbleRect.left - composerRect.left) / composerRect.width
                             : -1;
-                        const outgoingHint = /(outgoing|sent|mine|own|is-out|my-message|message--out)/i.test(directionMarker) ||
-                            (composerRect && bubbleRect.width > 0 &&
-                                bubbleRect.width < composerRect.width * 0.9 &&
-                                centerInChatPane > 0.56 && leftInChatPane > 0.12);
+                        // Bubble position alone is unreliable during rapid scrolling
+                        // and in channels. Use explicit direction markers here;
+                        // Telegram-origin echoes are matched separately by the bot.
+                        const outgoingHint = /(?:^|[\s_:])(?:outgoing|sent|mine|own|is-out|my-message|message--out|out)(?:$|[\s_-])/i.test(directionMarker);
 
                         const name = getAuthor(row);
                         const role = getRole(row, name);
@@ -8794,8 +9200,7 @@ def parse_max_group_media(
                             data_id: safeAttr(row, "data-id"),
                             source_id_is_index: !Boolean(
                                 safeAttr(row, "data-message-id") ||
-                                safeAttr(row, "data-mid") ||
-                                safeAttr(row, "data-id")
+                                safeAttr(row, "data-mid")
                             ),
                             dom_id: `max-parser-message-${domIndex}`,
                             download_click_id: downloadClickId,
@@ -8914,6 +9319,7 @@ def parse_max_group_media(
 
         # Отделяем системные карточки и служебные строки перед финальной
         # фильтрацией и отправкой ограниченного окна сообщений.
+        # Collapse only exact or visibly truncated copies of the same long row.
         all_messages = _collapse_duplicate_index_rows(cleaned)
 
         # MAX иногда выводит количество голосов отдельной соседней .item, например
@@ -9013,6 +9419,10 @@ def parse_max_group_media(
                 # only catching up messages from today and yesterday.
                 migration_boundary = _build_message_baseline(all_messages, [])
                 migration_boundary["high_water_id"] = max(cached_source_ids)
+                # This boundary is based on the last known ID, not on all rows
+                # currently visible during the migration.
+                migration_boundary["older_keys"] = []
+                migration_boundary["boundary_datetime"] = ""
                 baseline_messages = []
                 migrated_new = []
                 for candidate in all_messages:
@@ -9020,7 +9430,7 @@ def parse_max_group_media(
                         mark_message_seen(_message_cache_stub(candidate), chat_id=chat_id)
                         baseline_messages.append(candidate)
                     elif (
-                        _message_can_be_prefiltered(candidate)
+                        _message_can_be_prefiltered(candidate, chat_id)
                         and not is_new_message(_message_cache_stub(candidate), chat_id=chat_id)
                     ):
                         migrated_known += 1
@@ -9122,7 +9532,7 @@ def parse_max_group_media(
                     history_marked += 1
                     continue
                 if (
-                    _message_can_be_prefiltered(candidate)
+                    _message_can_be_prefiltered(candidate, chat_id)
                     and not is_new_message(_message_cache_stub(candidate), chat_id=chat_id)
                 ):
                     prefiltered += 1
@@ -9239,12 +9649,13 @@ def parse_max_group_media(
                 # Prefer MAX's own viewer rendition when pixel dimensions tie.
                 # It can be visibly clearer than the in-chat WebP thumbnail even
                 # when both have the same dimensions and the viewer file is smaller.
-                best_image_rank = (0, 0, 0, 0, 0)
+                best_image_rank = (0, 0, 0, 0, 0, 0)
                 best_image_source = "card"
                 candidate_renditions = []
+                target_data = None
 
                 def consider_image_candidate(img_url, preloaded_media=None, from_viewer=False):
-                    nonlocal best_image, best_image_rank, best_image_source
+                    nonlocal best_image, best_image_rank, best_image_source, target_data
                     if img_url in emoji_image_urls:
                         return
                     media = preloaded_media or get_media_bytes(
@@ -9267,10 +9678,25 @@ def parse_max_group_media(
                         return
                     if detected_type != "image":
                         return
+                    data = bytes(media.get("bytes") or b"")
+                    if not _image_visual_hash(data):
+                        return
+                    if target_data and not _same_photo_rendition(target_data, data):
+                        debug_logger.warning(
+                            "MAX_IMAGE_RENDITION_REJECTED chat_id=%s source_id=%s reason=image_identity_mismatch",
+                            chat_id, msg.get("source_id") or msg.get("idx") or "?",
+                        )
+                        return
+                    if not target_data:
+                        target_data = data
                     rank = _image_quality_rank(media)
-                    source_name = "viewer" if from_viewer else "card"
+                    source_name = "download" if from_viewer == "download" else "viewer" if from_viewer else "card"
                     candidate_renditions.append((source_name, rank[1], rank[2], len(media.get("bytes") or b"")))
-                    selection_rank = (rank[0], rank[1], rank[2], int(from_viewer), rank[3])
+                    source_priority = 2 if from_viewer == "download" else int(bool(from_viewer))
+                    # Prefer resolution, then the verified original download.
+                    # At equal resolution compare detail before compressed size.
+                    detail = _image_detail_score(data)
+                    selection_rank = (rank[0], rank[1], rank[2], int(source_priority == 2), detail, rank[3])
                     if best_image is None or selection_rank > best_image_rank:
                         best_image = media
                         best_image_rank = selection_rank
@@ -9279,12 +9705,20 @@ def parse_max_group_media(
                 # The first available rendition is often a MAX thumbnail. Do not
                 # stop after it reaches an arbitrary size threshold: later URLs
                 # from the same exact image can still be sharper or less compressed.
-                for img_url in candidate_group[:16]:
+                # The visible image anchors all other candidates. If it cannot
+                # be read, an unrelated URL in the card is not a safe fallback.
+                consider_image_candidate(candidate_group[0])
+                if not target_data:
+                    debug_logger.warning(
+                        "MAX_IMAGE_ANCHOR_UNAVAILABLE chat_id=%s source_id=%s",
+                        chat_id, msg.get("source_id") or msg.get("idx") or "?",
+                    )
+                    continue
+                for img_url in candidate_group[1:16]:
                     consider_image_candidate(img_url)
                 if best_image:
-                    target_visual = _image_visual_hash(bytes(best_image.get("bytes") or b""))
                     viewer_urls = _open_exact_photo_viewer_candidate_urls(
-                        page, msg, str(best_image.get("url") or ""), chat_id=chat_id,
+                        page, msg, str(candidate_group[0] if candidate_group else best_image.get("url") or ""), chat_id=chat_id,
                     )
                     if viewer_urls:
                         debug_logger.info(
@@ -9302,7 +9736,7 @@ def parse_max_group_media(
                         )
                     try:
                         for viewer_url in viewer_urls[:8]:
-                            if viewer_url in emoji_image_urls or viewer_url in candidate_group:
+                            if viewer_url in emoji_image_urls:
                                 continue
                             viewer_media = get_media_bytes(
                                 viewer_url, media_type="image", chat_id=chat_id,
@@ -9310,18 +9744,24 @@ def parse_max_group_media(
                             )
                             if not viewer_media or not viewer_media.get("bytes") or viewer_media.get("type") != "image":
                                 continue
-                            viewer_visual = _image_visual_hash(bytes(viewer_media.get("bytes") or b""))
-                            if not _same_visual_image(target_visual, viewer_visual):
+                            if not _same_photo_rendition(target_data, bytes(viewer_media.get("bytes") or b"")):
                                 debug_logger.warning(
                                     "MAX_SCOPED_PHOTO_VIEWER_REJECTED chat_id=%s source_id=%s reason=image_identity_mismatch url=%s",
                                     chat_id, msg.get("source_id") or msg.get("idx") or "?",
                                     log_preview(viewer_url, 120),
                                 )
                                 continue
-                            candidate_group.append(viewer_url)
+                            if viewer_url not in candidate_group:
+                                candidate_group.append(viewer_url)
                             consider_image_candidate(
                                 viewer_url, preloaded_media=viewer_media, from_viewer=True,
                             )
+                        if viewer_urls:
+                            original = _download_open_photo_original(
+                                page, target_data, chat_id, msg.get("source_id") or msg.get("idx") or "?"
+                            )
+                            if original:
+                                consider_image_candidate("", preloaded_media=original, from_viewer="download")
                     finally:
                         if viewer_urls:
                             try:
@@ -9341,7 +9781,7 @@ def parse_max_group_media(
                     )
                     media_files.append(best_image)
                     debug_logger.info(
-                        "MAX_IMAGE_RENDITION_SELECTED chat_id=%s source_id=%s pixels=%sx%s bytes=%s selected_from=%s candidates=%s tried_renditions=%s telegram_upload=photo",
+                        "MAX_IMAGE_RENDITION_SELECTED chat_id=%s source_id=%s pixels=%sx%s bytes=%s selected_from=%s candidates=%s tried_renditions=%s",
                         chat_id, msg.get("source_id") or msg.get("idx") or "?",
                         best_image.get("width"), best_image.get("height"),
                         len(best_image.get("bytes") or b""), best_image_source,
@@ -9700,6 +10140,7 @@ def parse_max_group_media(
                 media["hash"] = visual_cache_hash if media.get("visual_fallback") and visual_cache_hash else media_hash
                 if visual_cache_hash:
                     media["visual_hash"] = visual_cache_hash
+                    media["visual_color"] = _image_color_key(bytes(data))
                 unique_media.append(media)
                 if media.get("type") == "image" and visual_hash:
                     seen_direct_visual_hashes.append(visual_hash)
@@ -9725,6 +10166,7 @@ def parse_max_group_media(
             human_posts.append({
                 "source_id": msg.get("source_id", ""),
                 "source_id_is_index": bool(msg.get("source_id_is_index")),
+                "row_identity": _message_baseline_identity(msg),
                 "idx": msg.get("idx"),
                 "data_message_id": msg.get("data_message_id", ""),
                 "mid": msg.get("mid", ""),
@@ -10543,7 +10985,8 @@ def send_message_to_max(
                         // Do not use the row's array index as identity: a new
                         // message can shift old rows and falsely look like a send.
                         const signature = String(id || '') + '|' + time + '|' + text + '|' + filename + '|' + mediaKind;
-                        return {id: String(id), text, time, filename, media: nodes.length > 0, mediaKind, outgoing, signature};
+                        const stableId = row.getAttribute('data-message-id') || row.getAttribute('data-mid') || '';
+                        return {id: String(id), stableId: String(stableId), text, time, filename, media: nodes.length > 0, mediaKind, outgoing, signature};
                     });
                 }""")
                 payload_items = upload_payload if isinstance(upload_payload, (list, tuple)) else [upload_payload]
@@ -10560,7 +11003,7 @@ def send_message_to_max(
                         for name in expected_names
                     )
                     result.append({
-                        "id": str(row.get("id") or ""), "text": text,
+                        "id": str(row.get("id") or ""), "stable_id": str(row.get("stableId") or ""), "text": text,
                         "time": str(row.get("time") or ""),
                         "filename": filename,
                         "media": bool(row.get("media") or has_named_upload),

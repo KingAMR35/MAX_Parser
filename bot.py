@@ -230,6 +230,8 @@ public_max_send_albums = {}
 _send_to_max_command_menu_state = {}
 _send_to_max_command_menu_lock = threading.RLock()
 _max_send_button_sync_lock = threading.RLock()
+_max_send_button_cleanup_done = set()
+_max_send_button_cleanup_times = {}
 max_outbound_suppressions = {}
 max_outbound_suppressions_lock = threading.RLock()
 project_access_message_ids = {}
@@ -423,6 +425,20 @@ def _media_to_bytesio(media: dict) -> io.IOBase:
         file_obj.name = filename
     file_obj.seek(0)
     return file_obj
+
+
+# Telegram recompresses sendPhoto uploads. Sending the source as a document
+# preserves its bytes; set this to "photo" for Telegram's photo presentation.
+MAX_TELEGRAM_PHOTO_MODE = os.getenv("MAX_TELEGRAM_PHOTO_MODE", "original").strip().lower()
+
+
+def _send_original_photo_as_document(destination_chat_id, media, caption=""):
+    upload = _media_to_bytesio(media)
+    filename = str(getattr(upload, "name", "") or media.get("filename") or "photo.webp")
+    options = {"visible_file_name": filename, "disable_content_type_detection": True}
+    if caption:
+        options.update(caption=caption, parse_mode="HTML")
+    return _telegram_call(bot.send_document, destination_chat_id, upload, **options)
 
 
 def _telegram_photo_upload(media: dict) -> io.IOBase:
@@ -762,13 +778,62 @@ def _record_parser_sent_post(
         "text_sent": bool(text_sent),
         "has_media": bool(post.get("media_files")),
         "media_hashes": _post_media_hashes(post),
+        "media_visual_hashes": [
+            item["visual_hash"] for item in (post.get("media_files") or [])
+            if isinstance(item, dict) and item.get("visual_hash")
+        ],
         "source_id_is_index": bool(post.get("source_id_is_index")),
         "is_outgoing": bool(post.get("is_outgoing")),
+        "max_button_managed": True,
         "name": str(post.get("name") or "")[:100],
         "date": str(post.get("date") or "")[:32],
         "time": str(post.get("time") or "")[:24],
     }
     _append_sent_parser_record(record)
+
+
+def _upgrade_legacy_photo_record(chat_id: int, destination_chat_id: int, post: dict) -> bool:
+    """Bind an old photo record to its new visual identity when the row matches."""
+    if not post.get("source_id_is_index") or is_message_reparse_requested(post, chat_id):
+        return False
+    source_id = str(post.get("data_id") or "").strip()
+    date = str(post.get("date") or "").strip()
+    time_key = _post_time_key(post.get("time"))
+    name = str(post.get("name") or "").strip().casefold()
+    text = " ".join(str(post.get("text") or "").split())
+    media = post.get("media_files") or []
+    if not (source_id and date and time_key and name and name != "аноним" and len(media) == 1
+            and media[0].get("type") == "image" and media[0].get("visual_hash")):
+        return False
+    with _sent_parser_messages_lock:
+        matches = []
+        for index, record in enumerate(_sent_parser_messages):
+            try:
+                if (record.get("origin") == "bot" or record.get("max_button_managed")
+                        or record.get("source_id_is_index") or not record.get("has_media")
+                        or int(record.get("chat_id") or 0) != int(chat_id)
+                        or int(record.get("destination_chat_id") or record.get("chat_id") or 0) != int(destination_chat_id)):
+                    continue
+                if (str(record.get("source_id") or "").strip() == source_id
+                        and str(record.get("date") or "").strip() == date
+                        and _post_time_key(record.get("time")) == time_key
+                        and str(record.get("name") or "").strip().casefold() == name
+                        and "full_text" in record
+                        and " ".join(str(record.get("full_text") or "").split()) == text):
+                    matches.append(index)
+            except (TypeError, ValueError):
+                continue
+        if len(matches) != 1:
+            return False
+        index = matches[0]
+        updated = dict(_sent_parser_messages[index])
+        updated["media_visual_hashes"] = [media[0]["visual_hash"]]
+        _sent_parser_messages[index] = updated
+        _save_sent_parser_messages_locked()
+    mark_message_seen(post, chat_id=chat_id)
+    save_message_cache()
+    debug_logger.info("MAX_LEGACY_PHOTO_IDENTITY_UPGRADED chat_id=%s source_id=%s", chat_id, source_id)
+    return True
 
 
 def _find_uncaptioned_media_record(chat_id: int, post: dict):
@@ -1504,27 +1569,20 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
         if media.get("type") == "emoji" or str(media.get("url") or "").strip() in emoji_image_urls:
             continue
         _normalize_inline_video_media(media, post)
-        is_poll_image = bool(post.get("poll")) and media.get("type") == "image"
-        if (
-            media.get("type") in {"image", "video_note"}
-            and not is_poll_image
-            and not (ctx is not None and ctx.get("force_reparse"))
-            and _media_already_sent(media, chat_id)
-        ):
-            if ctx is not None:
-                ctx["suppressed_media"] += 1
-            debug_logger.info(
-                "MEDIA_SKIPPED chat_id=%s source_id=%s reason=media_already_sent hash=%s",
-                chat_id, post.get("source_id") or post.get("idx") or "?",
-                media.get("hash") or get_media_hash(data=media.get("bytes")),
-            )
-            continue
+        # A media file may be posted again in a different MAX message.
+        # Deduplication is performed on the message before this point.
         send_media.append(media)
 
     location = post.get("location") or {}
     contact = post.get("contact") or {}
     poll = post.get("poll") or {}
     special_sent = False
+
+    def send_image_with_caption(media, caption=""):
+        if MAX_TELEGRAM_PHOTO_MODE == "photo":
+            options = {"caption": caption, "parse_mode": "HTML"} if caption else {}
+            return _telegram_call(bot.send_photo, destination_chat_id, _telegram_photo_upload(media), **options)
+        return _send_original_photo_as_document(destination_chat_id, media, caption)
 
     def yandex_link(loc: dict) -> str:
         lat=loc.get("latitude"); lon=loc.get("longitude")
@@ -1543,9 +1601,8 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
         caption=f'Геопозиция: <a href="{escape_html(url)}">ссылка на геопозицию</a>'
         map_media=next((m for m in send_media if m.get("type")=="image"),None)
         if map_media:
-            obj=_telegram_photo_upload(map_media)
             try:
-                _telegram_call(bot.send_photo,destination_chat_id,obj,caption=caption,parse_mode="HTML")
+                send_image_with_caption(map_media, caption)
             except Exception as exc:
                 print(f"⚠️ [{chat_id}] Не удалось отправить карту с caption: {exc}")
                 _telegram_call(bot.send_message,destination_chat_id,caption,parse_mode="HTML",**NO_PREVIEW)
@@ -1578,11 +1635,10 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
         )
         poll_image = next((media for media in send_media if media.get("type") == "image"), None)
         if poll_image:
-            image_file = _telegram_photo_upload(poll_image)
             if len(poll_text) <= 1024:
-                _telegram_call(bot.send_photo, destination_chat_id, image_file, caption=poll_text, parse_mode="HTML")
+                send_image_with_caption(poll_image, poll_text)
             else:
-                _telegram_call(bot.send_photo, destination_chat_id, image_file)
+                send_image_with_caption(poll_image)
                 _telegram_call(bot.send_message, destination_chat_id, poll_text, parse_mode="HTML", **NO_PREVIEW)
         else:
             _telegram_call(bot.send_message, destination_chat_id, poll_text, parse_mode="HTML", **NO_PREVIEW)
@@ -1617,7 +1673,8 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
     album_media = (
         [
             media for media in send_media
-            if media.get("type") in {"image", "sticker"}
+            if (media.get("type") == "image" and MAX_TELEGRAM_PHOTO_MODE == "photo")
+            or media.get("type") == "sticker"
             or (media.get("type") == "video" and _media_is_mp4_file(media))
         ]
     )
@@ -1674,6 +1731,12 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
 
     for media in send_media:
         media_type=media.get("type")
+        if media_type == "image" and MAX_TELEGRAM_PHOTO_MODE != "photo":
+            caption = msg_text if caption_pending and len(msg_text) <= 1024 else ""
+            _send_original_photo_as_document(destination_chat_id, media, caption)
+            if caption:
+                caption_pending = False
+            continue
         obj = _telegram_photo_upload(media) if media_type in {"image", "sticker"} else _media_to_bytesio(media)
         filename = str(getattr(obj, "name", None) or media.get("filename") or "document.bin")
         if media_type in {"image", "sticker"}:
@@ -1820,12 +1883,9 @@ def _send_post(
 ) -> tuple[bool, int | None]:
     destination_chat_id = int(destination_chat_id or chat_id)
     post_id = str(post.get("source_id") or post.get("idx") or "?")
-    button_chat = get_chat_by_id(int(chat_id))
-    button_keyboard = (
-        _public_max_send_button_keyboard(int(chat_id))
-        if _max_send_button_is_eligible(button_chat)
-        else None
-    )
+    # Attach the single button after the post is recorded and the destination
+    # has been reconciled. Individual sends must never create their own buttons.
+    button_keyboard = None
     context = {
         "chat_id": chat_id,
         "destination_chat_id": destination_chat_id,
@@ -2177,6 +2237,8 @@ def _process_posts(
     debug_logger.info("CHAT_PROCESS_START chat_id=%s title=%s posts=%s", chat_id, log_preview(title, 100), len(posts))
     cycle_ids = set()
     for post in posts:
+        if is_max_outbound_post(post, chat_id):
+            post["is_outgoing"] = True
         if bool(post.get("is_outgoing")):
             _mark_parser_record_outgoing(chat_id, destination_chat_id, post)
         source_id = str(post.get("source_id") or "").strip()
@@ -2249,6 +2311,16 @@ def _process_posts(
         if (
             not force_poll_send
             and not force_reparse_send
+            and _upgrade_legacy_photo_record(chat_id, destination_chat_id, post)
+        ):
+            _cleanup_post_media(post)
+            skipped_count += 1
+            diagnostic_posts.append(_diagnostic_post(post, "skipped", "фотография уже отправлена"))
+            continue
+
+        if (
+            not force_poll_send
+            and not force_reparse_send
             and not is_new_message(post, chat_id=chat_id)
         ):
             _cleanup_post_media(post)
@@ -2311,7 +2383,7 @@ def _process_posts(
             )
         )
     )
-    if should_sync_button:
+    if should_sync_button and record_diagnostics:
         try:
             _sync_max_send_button(
                 int(chat_id),
@@ -2831,14 +2903,17 @@ def run_one_parse_cycle():
                 or get_or_create_chat_connection_generation(chat_id)
                 or ""
             )
-            parse_max_group_media(
-                group_url=max_url,
-                chat_id=chat_id,
-                session_path=_session_path_for_chat(chat),
-                post_callback=consume_post,
-                source_type_callback=lambda detected, cid=chat_id: _update_detected_source_type(cid, detected),
-                connection_generation=connection_generation,
-            )
+            try:
+                parse_max_group_media(
+                    group_url=max_url,
+                    chat_id=chat_id,
+                    session_path=_session_path_for_chat(chat),
+                    post_callback=consume_post,
+                    source_type_callback=lambda detected, cid=chat_id: _update_detected_source_type(cid, detected),
+                    connection_generation=connection_generation,
+                )
+            finally:
+                _sync_max_send_button_after_scan(chat_id)
             _clear_session_expiry_notice(chat)
             _clear_max_source_access_failures(chat_id)
             _verify_manual_source_type(chat_id)
@@ -2940,14 +3015,17 @@ def process_single_chat(chat):
             or get_or_create_chat_connection_generation(chat_id)
             or ""
         )
-        parse_max_group_media(
-            group_url=max_url,
-            chat_id=chat_id,
-            session_path=_session_path_for_chat(chat),
-            post_callback=consume_post,
-            source_type_callback=lambda detected, cid=chat_id: _update_detected_source_type(cid, detected),
-            connection_generation=connection_generation,
-        )
+        try:
+            parse_max_group_media(
+                group_url=max_url,
+                chat_id=chat_id,
+                session_path=_session_path_for_chat(chat),
+                post_callback=consume_post,
+                source_type_callback=lambda detected, cid=chat_id: _update_detected_source_type(cid, detected),
+                connection_generation=connection_generation,
+            )
+        finally:
+            _sync_max_send_button_after_scan(chat_id)
         _clear_session_expiry_notice(chat)
         _clear_max_source_access_failures(chat_id)
         _verify_manual_source_type(chat_id)
@@ -7554,6 +7632,24 @@ def _send_max_payload_with_sender(
         "source_type_callback": source_type_callback,
     }
     text = f"{header}\n\n{body}".strip() if header else body
+
+    outbound_visuals = max_outbound_photo_fingerprints(media)
+
+    def remember_before_send(media_hashes):
+        remember_max_outbound_post(int(chat_id), text, visuals=outbound_visuals)
+        if on_before_send:
+            on_before_send(media_hashes)
+
+    def remember_confirmed(source_id, row):
+        # data-id can be a recycled row position, so only store a confirmed
+        # message ID when MAX explicitly exposes data-message-id or data-mid.
+        stable_id = (row or {}).get("stable_id")
+        remember_max_outbound_post(int(chat_id), text, stable_id, visuals=outbound_visuals)
+        if on_send_confirmed:
+            on_send_confirmed(source_id, row)
+
+    common["on_before_send"] = remember_before_send
+    common["on_send_confirmed"] = remember_confirmed
     send_message_to_max(
         text=text,
         media=media,
@@ -7715,36 +7811,16 @@ def _max_send_anchor_is_parser_post(chat_id, message_id):
 
 
 def _clear_max_send_anchor(chat_id, destination_chat_id, message_id):
-    is_parser_post = _max_send_anchor_is_parser_post(chat_id, message_id)
     try:
-        if is_parser_post:
-            bot.edit_message_reply_markup(
-                int(destination_chat_id), int(message_id), reply_markup=None
-            )
-        else:
-            bot.delete_message(int(destination_chat_id), int(message_id))
-            with _sent_parser_messages_lock:
-                before = len(_sent_parser_messages)
-                _sent_parser_messages[:] = [
-                    record for record in _sent_parser_messages
-                    if not (
-                        record.get("origin") == "bot"
-                        and int(record.get("destination_chat_id") or record.get("chat_id") or 0)
-                        == int(destination_chat_id)
-                        and int(message_id) in {
-                            int(value) for value in record.get("message_ids") or []
-                        }
-                    )
-                ]
-                if len(_sent_parser_messages) != before:
-                    _save_sent_parser_messages_locked()
-    except Exception:
-        try:
-            bot.edit_message_reply_markup(
-                int(destination_chat_id), int(message_id), reply_markup=None
-            )
-        except Exception:
-            pass
+        # Moving the keyboard must never delete the message carrying it.
+        bot.edit_message_reply_markup(
+            int(destination_chat_id), int(message_id), reply_markup=None
+        )
+        return True
+    except Exception as error:
+        return any(marker in str(error).casefold() for marker in (
+            "message is not modified", "message to edit not found", "message_id_invalid"
+        ))
 
 
 def _latest_parser_send_anchor(chat_id, destination_chat_id):
@@ -7777,9 +7853,20 @@ def _mark_parser_record_outgoing(chat_id, destination_chat_id, post):
     with _sent_parser_messages_lock:
         for index, record in enumerate(_sent_parser_messages):
             try:
+                same_identity = (
+                    not post.get("source_id_is_index")
+                    and not record.get("source_id_is_index")
+                    and str(record.get("source_id") or "").strip() == source_id
+                )
+                if not same_identity:
+                    token = get_message_reparse_token(post)
+                    same_identity = bool(
+                        token.startswith("reparse-v1:sig:")
+                        and token in (record.get("reparse_tokens") or [])
+                    )
                 matches_record = (
                     record.get("origin") != "bot"
-                    and str(record.get("source_id") or "").strip() == source_id
+                    and same_identity
                     and int(record.get("chat_id") or 0) == int(chat_id)
                     and int(record.get("destination_chat_id") or record.get("chat_id") or 0)
                     == int(destination_chat_id)
@@ -7973,6 +8060,18 @@ def _latest_parser_anchor_for_destination(destination_chat_id, eligible_chat_ids
             message_ids = [int(value) for value in record.get("message_ids") or []]
             if source_chat_id not in eligible_chat_ids or record_destination != int(destination_chat_id) or not message_ids:
                 continue
+            # A send and a parse can overlap. Reconcile records made before
+            # the outgoing marker was saved, including already-cached rows.
+            if is_max_outbound_post({
+                "source_id": record.get("source_id"),
+                "source_id_is_index": record.get("source_id_is_index"),
+                "name": record.get("name"),
+                "text": record.get("full_text"),
+                "date": record.get("date"),
+                "time": record.get("time"),
+                "media_visual_hashes": record.get("media_visual_hashes") or [],
+            }, source_chat_id):
+                continue
             # Telegram message IDs increase within a destination chat, so they
             # give a reliable global order across several MAX sources routed to
             # the same Telegram destination.
@@ -8023,25 +8122,8 @@ def _sync_max_send_button(chat_id, anchor_message_id=None, destination_chat_id=N
         winner_chat_id = int(latest[1]) if latest else None
         target_id = int(latest[0]) if latest else None
 
-        # The just-sent post is an explicit fresh anchor; prefer it when the
-        # message record has not reached the local sent-record cache yet.
-        if anchor_message_id and chat_id in eligible_ids:
-            explicit_id = int(anchor_message_id)
-            if target_id is None or explicit_id > target_id:
-                winner_chat_id, target_id = chat_id, explicit_id
-
-        if target_id is None:
-            stored = []
-            for candidate in eligible:
-                try:
-                    saved_id = int(candidate.get("max_send_button_message_id") or 0)
-                    if saved_id > 0:
-                        stored.append((saved_id, int(candidate["chat_id"])))
-                except (KeyError, TypeError, ValueError):
-                    continue
-            if stored:
-                target_id, winner_chat_id = max(stored)
-
+        # Only recorded incoming MAX posts can own the button. In particular,
+        # admin copies and Telegram-to-MAX echoes are never valid anchors.
         # Remove the stale inline keyboard from every older anchor in this
         # destination, including anchors belonging to another linked MAX chat.
         for candidate in scoped_chats:
@@ -8052,17 +8134,9 @@ def _sync_max_send_button(chat_id, anchor_message_id=None, destination_chat_id=N
                 continue
             if not existing_id or (candidate_id == winner_chat_id and existing_id == target_id):
                 continue
-            try:
-                # Moving a button must never delete the Telegram message itself.
-                bot.edit_message_reply_markup(
-                    destination_chat_id, existing_id, reply_markup=None
-                )
-            except Exception as error:
-                if "message is not modified" not in str(error).lower():
-                    debug_logger.info(
-                        "MAX_SEND_BUTTON_MOVE_FAILED chat_id=%s message_id=%s error=%s",
-                        candidate_id, existing_id, log_preview(error, 160),
-                    )
+            if not _clear_max_send_anchor(candidate_id, destination_chat_id, existing_id):
+                debug_logger.info("MAX_SEND_BUTTON_MOVE_RETRY chat_id=%s message_id=%s", candidate_id, existing_id)
+                return False
             set_max_send_button_message_id(candidate_id, None)
 
         if not eligible or target_id is None or winner_chat_id is None:
@@ -8080,18 +8154,11 @@ def _sync_max_send_button(chat_id, anchor_message_id=None, destination_chat_id=N
             return False
         previous_winner_id = int(winner_chat.get("max_send_button_message_id") or 0)
         if previous_winner_id and previous_winner_id != target_id:
-            try:
-                bot.edit_message_reply_markup(
-                    destination_chat_id, previous_winner_id, reply_markup=None
-                )
-            except Exception as error:
-                if "message is not modified" not in str(error).lower():
-                    debug_logger.info(
-                        "MAX_SEND_BUTTON_MOVE_FAILED chat_id=%s message_id=%s error=%s",
-                        winner_chat_id, previous_winner_id, log_preview(error, 160),
-                    )
+            if not _clear_max_send_anchor(winner_chat_id, destination_chat_id, previous_winner_id):
+                return False
             set_max_send_button_message_id(winner_chat_id, None)
 
+        _remove_legacy_max_send_buttons(destination_chat_id, target_id)
         keyboard = _public_max_send_button_keyboard(winner_chat_id)
         try:
             bot.edit_message_reply_markup(
@@ -8112,6 +8179,41 @@ def _sync_max_send_button(chat_id, anchor_message_id=None, destination_chat_id=N
                 winner_chat_id, target_id, log_preview(error, 180),
             )
             return False
+
+
+def _sync_max_send_button_after_scan(chat_id):
+    try:
+        _sync_max_send_button(chat_id)
+    except Exception as error:
+        debug_logger.warning("MAX_SEND_BUTTON_SCAN_SYNC_FAILED chat_id=%s error_type=%s", chat_id, type(error).__name__)
+
+
+def _remove_legacy_max_send_buttons(destination_chat_id, target_id):
+    """Remove old keyboards in small batches without deleting messages."""
+    now = time.monotonic()
+    if now - _max_send_button_cleanup_times.get(destination_chat_id, 0) < 10:
+        return
+    _max_send_button_cleanup_times[destination_chat_id] = now
+    candidates = []
+    for record in _sent_parser_records_snapshot():
+        if record.get("origin") == "bot" or record.get("max_button_managed"):
+            continue
+        try:
+            destination = int(record.get("destination_chat_id") or record.get("chat_id") or 0)
+            if destination != int(destination_chat_id):
+                continue
+            for value in record.get("message_ids") or []:
+                message_id = int(value)
+                key = (destination, message_id)
+                if message_id != target_id and key not in _max_send_button_cleanup_done:
+                    candidates.append(key)
+        except (TypeError, ValueError):
+            continue
+    for destination, message_id in sorted(set(candidates), reverse=True)[:3]:
+        if _clear_max_send_anchor(0, destination, message_id):
+            _max_send_button_cleanup_done.add((destination, message_id))
+        else:
+            break
 
 
 def _cleanup_legacy_max_send_buttons():
