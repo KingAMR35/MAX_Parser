@@ -6715,6 +6715,171 @@ def _scroll_max_message_feed_to_latest(page, chat_id):
         return {}
 
 
+def _clean_max_message_rows(raw_messages, deduplicate=True):
+    cleaned = []
+    seen_ids = set()
+    for msg in raw_messages:
+        text = _normalize_message_lines(msg.get("text") or "")
+        text = _coalesce_leading_emoji_lines(text, msg.get("emoji_texts") or [])
+        # MAX sometimes exposes animated emoji as ordinary text nodes and
+        # misses the animation marker. Their block-level wrappers still
+        # create false blank lines, so normalize whenever the DOM supplied
+        # the emoji glyphs, not only when its animation hint was detected.
+        if msg.get("emoji_texts"):
+            text = _coalesce_embedded_animated_emoji_lines(
+                text, msg.get("emoji_texts") or []
+            )
+        text = _strip_browser_video_fallback(text)
+        name = " ".join((msg.get("name") or "").split()).strip()
+        source_id = str(msg.get("source_id") or "").strip()
+        reply_text = " ".join((msg.get("reply_text") or "").split()).strip()
+        if re.match(
+            r"^(today|yesterday|сегодня|вчера|new messages?|новые сообщения)\b",
+            name,
+            re.I,
+        ):
+            name = ""
+        if name and text and name.casefold() == text.casefold():
+            name = ""
+        if name and text:
+            prefix = name + " "
+            while text.casefold().startswith(prefix.casefold()):
+                text = text[len(prefix):].strip()
+        if reply_text and text.casefold().startswith(reply_text.casefold()):
+            text = text[len(reply_text):].strip()
+        msg["name"] = name or "Аноним"
+        if re.fullmatch(r"\d{1,2}:\d{2}", text) and (msg.get("attachments") or re.search(r"voice|audio|video|круж|голос", json.dumps(msg, ensure_ascii=False), re.I)):
+            text = ""
+        msg["text"] = text
+        msg["source_id"] = source_id
+        if not is_human_message(msg):
+            continue
+        if source_id and deduplicate:
+            if source_id in seen_ids:
+                existing = next((x for x in cleaned if str(x.get("source_id") or "") == source_id), None)
+                if existing and existing.get("_pre_signature") == msg.get("_pre_signature"):
+                    continue
+            seen_ids.add(source_id)
+        cleaned.append(msg)
+
+    return cleaned
+
+
+def _find_max_preview_row(rows, record):
+    """Find one selected source row without trusting recycled DOM indexes."""
+    source_id = str(record.get("source_id") or "").strip()
+    date = str(record.get("date") or "").strip()
+    time_text = str(record.get("time") or "").strip()
+    name = normalize_for_hash(str(record.get("name") or "")).casefold()
+    text = normalize_for_hash(str(record.get("full_text") or ""))
+    expected_time = _message_datetime({"date": date, "time": time_text})
+
+    def same_metadata(row):
+        if expected_time and _message_datetime(row) != expected_time:
+            return False
+        if name and normalize_for_hash(str(row.get("name") or "")).casefold() != name:
+            return False
+        if "full_text" in record:
+            current_text = normalize_for_hash(str(row.get("text") or ""))
+            if current_text != text and not (
+                len(str(record.get("full_text") or "")) == 4000 and current_text.startswith(text)
+            ):
+                return False
+        return True
+
+    if source_id and record.get("source_id_is_index") is False:
+        matches = [
+            row for row in rows
+            if source_id in {
+                str(row.get("data_message_id") or "").strip(),
+                str(row.get("mid") or "").strip(),
+            } and same_metadata(row)
+        ]
+        if len(matches) > 1:
+            raise RuntimeError("MAX_PREVIEW_MESSAGE_AMBIGUOUS")
+        if matches:
+            return matches[0]
+
+    if not date or not time_text or "full_text" not in record:
+        return None
+    if not expected_time or not re.fullmatch(r"\d{1,2}:\d{2}(?:\s*[AP]M)?", time_text, re.I):
+        return None
+    matches = []
+    for row in rows:
+        if not same_metadata(row):
+            continue
+        if record.get("has_media") and not any(row.get(key) for key in (
+            "images", "documents", "attachments", "photo_visual_hint", "voice_hint",
+            "video_note_hint", "sticker_hint", "animated_emoji_hint",
+        )):
+            continue
+        # A media-only anonymous row has no reliable identity.
+        if not text and name in {"", "аноним"}:
+            continue
+        matches.append(row)
+    if len(matches) > 1:
+        raise RuntimeError("MAX_PREVIEW_MESSAGE_AMBIGUOUS")
+    return matches[0] if matches else None
+
+
+def _preview_media_matches_record(post, record):
+    """Verify media-only index rows against the saved attachment identity."""
+    if not record.get("has_media"):
+        return True
+    media = post.get("media_files") or []
+    if not media:
+        return False
+    # A true MAX message ID is sufficient. Positional IDs are not.
+    if record.get("source_id_is_index") is False and not post.get("source_id_is_index"):
+        if str(record.get("source_id") or "") == str(post.get("source_id") or ""):
+            return True
+    if str(record.get("full_text") or "").strip():
+        return True
+    hashes = set(str(value) for value in record.get("media_hashes") or [])
+    hashes.update(str(value) for value in record.get("media_visual_hashes") or [])
+    for item in media:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("hash") or "") in hashes:
+            return True
+        current = _parse_visual_cache_key(item.get("visual_hash"))
+        if current and any(
+            _similar_visual_image(current, _parse_visual_cache_key(value))
+            for value in hashes
+        ):
+            return True
+    # Older records may only have a byte hash of a compressed thumbnail.
+    # The caller already required exactly one row with this author and minute.
+    if not record.get("media_visual_hashes"):
+        name = normalize_for_hash(str(record.get("name") or "")).casefold()
+        return bool(name and name != "аноним" and record.get("date") and record.get("time"))
+    return False
+
+
+def _scroll_max_history_for_preview(page, direction):
+    """Move one viewport toward older messages in MAX's inner scroller."""
+    return page.evaluate(r"""direction => {
+        const rows = [...document.querySelectorAll('.item')];
+        const candidates = new Map();
+        for (const row of rows) {
+            for (let node=row.parentElement, depth=0; node && node!==document.body && depth<24;
+                 node=node.parentElement, depth++) {
+                const range=node.scrollHeight-node.clientHeight;
+                if (range>30 && /auto|scroll|overlay|hidden/.test(getComputedStyle(node).overflowY)) {
+                    if (!candidates.has(node)) candidates.set(node, {node, depth, count:node.querySelectorAll('.item').length});
+                }
+            }
+        }
+        const target=[...candidates.values()].sort((a,b)=>(b.count-a.count)||(a.depth-b.depth))[0]?.node;
+        if (!target) return false;
+        const before=target.scrollTop;
+        const step=Math.max(150, target.clientHeight*0.8);
+        target.scrollTop=before+(direction==='descending' ? step : -step);
+        target.dispatchEvent(new Event('scroll', {bubbles:true}));
+        return Math.abs(target.scrollTop-before)>1;
+    }""", direction)
+
+
 def parse_max_group_media(
     group_url: str,
     chat_id: int,
@@ -6725,6 +6890,7 @@ def parse_max_group_media(
     post_callback=None,
     source_type_callback=None,
     connection_generation: str = None,
+    preview_record: dict = None,
 ) -> Union[List[Dict], Dict[str, object]]:
     """Парсит чат MAX через точные карточки .item[data-index]."""
     debug_logger.info("MAX_PARSE_START chat_id=%s", chat_id)
@@ -6919,12 +7085,18 @@ def parse_max_group_media(
             page.wait_for_timeout(700)
         except Exception as e:
             print(f"[{chat_id}] ⚠️ Не удалось загрузить/прогреть последние сообщения: {e}")
-        raw_messages = page.evaluate(
+        def extract_raw_messages(limit=MAX_MESSAGES_TO_PARSE):
+            return page.evaluate(
             r"""
             maxMessagesToParse => {
                 const results = [];
                 const allRows = Array.from(document.querySelectorAll('.item'));
-                const rowLimit = Math.max(0, Math.floor(Number(maxMessagesToParse) || 0));
+                const previewWindow = Number(maxMessagesToParse) < 0;
+                const rowLimit = Math.max(0, Math.floor(Math.abs(Number(maxMessagesToParse)) || 0));
+                if (previewWindow) {
+                    // The same DOM index may refer to a different row after scrolling.
+                    allRows.forEach(row=>row.removeAttribute("data-max-parser-message-id"));
+                }
                 let indexed=[];
                 for (const attr of ['data-message-id','data-mid','data-id','data-index']) {
                     const candidates=allRows.map(row=>{
@@ -6935,9 +7107,21 @@ def parse_max_group_media(
                     if (candidates.length>=2) { indexed=candidates; break; }
                 }
                 const descending=indexed.length>=2 && indexed[0].key>indexed[indexed.length-1].key;
-                const firstSelectedIndex=descending ? 0 : Math.max(0,allRows.length-rowLimit);
+                let firstSelectedIndex=descending ? 0 : Math.max(0,allRows.length-rowLimit);
+                if (previewWindow && allRows.length > rowLimit) {
+                    // MAX can retain hundreds of rows in the DOM while scrolling.
+                    // Inspect the window around the current viewport, including old rows.
+                    let nearest=0, distance=Infinity;
+                    allRows.forEach((row,index)=>{
+                        const box=row.getBoundingClientRect();
+                        const delta=Math.abs((box.top+box.bottom)/2-innerHeight/2);
+                        if(delta<distance){nearest=index;distance=delta;}
+                    });
+                    firstSelectedIndex=Math.max(0,Math.min(allRows.length-rowLimit,nearest-Math.floor(rowLimit/2)));
+                }
                 const rows = rowLimit
-                    ? (descending ? allRows.slice(0,rowLimit) : allRows.slice(firstSelectedIndex))
+                    ? (previewWindow ? allRows.slice(firstSelectedIndex,firstSelectedIndex+rowLimit)
+                        : descending ? allRows.slice(0,rowLimit) : allRows.slice(firstSelectedIndex))
                     : [];
 
                 function clean(value) {
@@ -9247,8 +9431,32 @@ def parse_max_group_media(
                 return results;
             }
             """,
-            MAX_MESSAGES_TO_PARSE,
+            limit,
         )
+        if preview_record is not None:
+            # Search only this chat, using the normal MAX extraction path.
+            # Do not change the delivery cache or enqueue a normal forwarding job.
+            selected = None
+            stalled = 0
+            deadline = time.monotonic() + 60
+            for _ in range(60):
+                raw_rows = extract_raw_messages(-200) or []
+                selected = _find_max_preview_row(
+                    _clean_max_message_rows(raw_rows, deduplicate=False), preview_record
+                )
+                if selected is not None:
+                    break
+                direction = "descending" if raw_rows and raw_rows[0].get("dom_order_descending") else "ascending"
+                moved = _scroll_max_history_for_preview(page, direction)
+                page.wait_for_timeout(500 if moved else 900)
+                stalled = 0 if moved else stalled + 1
+                if stalled >= 4 or time.monotonic() >= deadline:
+                    break
+            if selected is None:
+                raise RuntimeError("MAX_PREVIEW_MESSAGE_NOT_FOUND")
+            raw_messages = [selected]
+        else:
+            raw_messages = extract_raw_messages()
         if raw_messages is None:
             print(f"[{chat_id}] ⚠️ MAX не вернул список сообщений; считаю ленту пустой")
             raw_messages = []
@@ -9271,51 +9479,7 @@ def parse_max_group_media(
         # могут на мгновение перестроить DOM и изменить data-index у старых сообщений.
         # Ничего из этого цикла не отправляем. На следующем цикле сообщения будут
         # проверены по стабильной сигнатуре содержимого и уже отправленные не уйдут повторно.
-        cleaned = []
-        seen_ids = set()
-        for msg in raw_messages:
-            text = _normalize_message_lines(msg.get("text") or "")
-            text = _coalesce_leading_emoji_lines(text, msg.get("emoji_texts") or [])
-            # MAX sometimes exposes animated emoji as ordinary text nodes and
-            # misses the animation marker. Their block-level wrappers still
-            # create false blank lines, so normalize whenever the DOM supplied
-            # the emoji glyphs, not only when its animation hint was detected.
-            if msg.get("emoji_texts"):
-                text = _coalesce_embedded_animated_emoji_lines(
-                    text, msg.get("emoji_texts") or []
-                )
-            text = _strip_browser_video_fallback(text)
-            name = " ".join((msg.get("name") or "").split()).strip()
-            source_id = str(msg.get("source_id") or "").strip()
-            reply_text = " ".join((msg.get("reply_text") or "").split()).strip()
-            if re.match(
-                r"^(today|yesterday|сегодня|вчера|new messages?|новые сообщения)\b",
-                name,
-                re.I,
-            ):
-                name = ""
-            if name and text and name.casefold() == text.casefold():
-                name = ""
-            if name and text:
-                prefix = name + " "
-                while text.casefold().startswith(prefix.casefold()):
-                    text = text[len(prefix):].strip()
-            if reply_text and text.casefold().startswith(reply_text.casefold()):
-                text = text[len(reply_text):].strip()
-            msg["name"] = name or "Аноним"
-            if re.fullmatch(r"\d{1,2}:\d{2}", text) and (msg.get("attachments") or re.search(r"voice|audio|video|круж|голос", json.dumps(msg, ensure_ascii=False), re.I)):
-                text = ""
-            msg["text"] = text
-            msg["source_id"] = source_id
-            if not is_human_message(msg):
-                continue
-            if source_id:
-                if source_id in seen_ids:
-                    existing = next((x for x in cleaned if str(x.get("source_id") or "") == source_id), None)
-                    if existing and existing.get("_pre_signature") == msg.get("_pre_signature"):
-                        continue
-                seen_ids.add(source_id)
-            cleaned.append(msg)
+        cleaned = _clean_max_message_rows(raw_messages)
 
         # Отделяем системные карточки и служебные строки перед финальной
         # фильтрацией и отправкой ограниченного окна сообщений.
@@ -9359,7 +9523,8 @@ def parse_max_group_media(
             all_messages and all_messages[0].get("dom_order_descending")
         )
         all_messages = _order_max_messages(all_messages)
-        _refresh_ambiguous_forced_reparse_signatures(chat_id, all_messages)
+        if preview_record is None:
+            _refresh_ambiguous_forced_reparse_signatures(chat_id, all_messages)
         with MESSAGE_CACHE_LOCK:
             pending_reparse_tokens = set(forced_reparse_message_ids_by_chat.get(chat_id, set()))
         reparse_match_count = sum(
@@ -9386,13 +9551,16 @@ def parse_max_group_media(
                 "MAX_CONNECTION_GENERATION_CHANGED chat_id=%s current=%s",
                 chat_id, current_generation[:12],
             )
-        elif baseline_state.get("initialized") and current_generation:
+        elif preview_record is None and baseline_state.get("initialized") and current_generation:
             # Keep existing users' baseline when deploying this field for the
             # first time; only a later generation change starts a new catch-up.
             with MESSAGE_CACHE_LOCK:
                 message_baseline_by_chat[chat_id] = baseline_state
         first_connection = not bool(baseline_state.get("initialized"))
-        if first_connection:
+        if preview_record is not None:
+            if len(all_messages) != 1:
+                raise RuntimeError("MAX_PREVIEW_MESSAGE_AMBIGUOUS")
+        elif first_connection:
             # Persist the boundary independently of delivery cache entries.
             # Otherwise an empty/failed initial batch makes every polling cycle
             # look like a first connection and replays the same three posts.
@@ -10198,6 +10366,8 @@ def parse_max_group_media(
 
             })
             parsed_post = human_posts[-1]
+            if preview_record is not None and not _preview_media_matches_record(parsed_post, preview_record):
+                raise RuntimeError("MAX_PREVIEW_MEDIA_NOT_VERIFIED")
             parsed_types = [m.get("type", "unknown") for m in unique_media]
             media_info = [
                 (m.get("type"), len(m.get("bytes") or b""), m.get("content_type") or "",
@@ -10289,9 +10459,10 @@ def parse_max_group_media(
             )
             human_posts = human_posts[-MAX_MESSAGES_TO_PARSE:] if MAX_MESSAGES_TO_PARSE else []
 
-        recent_post_hashes_by_chat[chat_id] = {
-            _get_post_content_signature(post) for post in human_posts
-        }
+        if preview_record is None:
+            recent_post_hashes_by_chat[chat_id] = {
+                _get_post_content_signature(post) for post in human_posts
+            }
 
         media_counts = {}
         for post in human_posts:

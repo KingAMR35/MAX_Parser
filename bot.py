@@ -1001,6 +1001,91 @@ def _copy_sent_parser_record_to_destination(record, copy_message=None):
     return target_chat_id, copied_ids, failures
 
 
+_admin_max_preview_lock = threading.Lock()
+_admin_max_previews_in_progress = set()
+
+
+def _send_max_preview_to_admin(admin_id, record):
+    """Fetch one MAX message again and deliver it only to the requesting admin."""
+    key = (int(admin_id), str(record.get("record_id") or ""))
+    previous = getattr(_send_context, "current", None)
+    context = {
+        "chat_id": int(record.get("chat_id") or 0),
+        "destination_chat_id": int(admin_id),
+        "button_keyboard": None,
+        "inline_button_message_ids": [],
+        "source_id": str(record.get("source_id") or "?"),
+        "api_ok": 0, "api_errors": 0, "message_ids": [],
+        "suppressed_media": 0, "caption_sent": False, "text_sent": False,
+        "upload_files": [], "force_reparse": False,
+    }
+    posts = []
+    try:
+        if not is_admin(admin_id):
+            return
+        chat = get_chat_by_id(context["chat_id"])
+        if not chat or not chat.get("max_url"):
+            raise RuntimeError("MAX_PREVIEW_SOURCE_UNAVAILABLE")
+        posts = parse_max_group_media(
+            group_url=chat["max_url"],
+            chat_id=context["chat_id"],
+            session_path=_session_path_for_chat(chat),
+            preview_record=record,
+        )
+        if len(posts) != 1:
+            raise RuntimeError("MAX_PREVIEW_MESSAGE_NOT_FOUND")
+        _send_context.current = context
+        _send_post_impl(context["chat_id"], posts[0], destination_chat_id=int(admin_id))
+        if not context["api_ok"]:
+            raise RuntimeError("MAX_PREVIEW_EMPTY")
+        debug_logger.info("ADMIN_MAX_PREVIEW_SENT admin_id=%s record_id=%s parts=%s",
+                          admin_id, key[1], context["api_ok"])
+    except Exception as error:
+        debug_logger.exception("ADMIN_MAX_PREVIEW_FAILED admin_id=%s record_id=%s", admin_id, key[1])
+        reason = str(error)
+        if "MAX_PREVIEW_MESSAGE_NOT_FOUND" in reason:
+            message = "Не нашёл выбранное сообщение в истории MAX."
+        elif "MAX_PREVIEW_MESSAGE_AMBIGUOUS" in reason or "MAX_PREVIEW_MEDIA_NOT_VERIFIED" in reason:
+            message = "Не удалось однозначно подтвердить выбранное сообщение и его вложения."
+        elif "MAX_PREVIEW_SOURCE_UNAVAILABLE" in reason:
+            message = "Подключённый чат MAX недоступен."
+        else:
+            message = "Не удалось получить или отправить сообщение из MAX. Подробности в журнале бота."
+        try:
+            bot.send_message(int(admin_id), "⚠️ " + message, **NO_PREVIEW)
+        except Exception:
+            pass
+    finally:
+        _send_context.current = previous
+        for upload in context["upload_files"]:
+            try:
+                upload.close()
+            except Exception:
+                pass
+        for post in posts or []:
+            _cleanup_post_media(post)
+        with _admin_max_preview_lock:
+            _admin_max_previews_in_progress.discard(key)
+
+
+def _start_admin_max_preview(admin_id, record):
+    key = (int(admin_id), str(record.get("record_id") or ""))
+    with _admin_max_preview_lock:
+        if key in _admin_max_previews_in_progress:
+            return False
+        _admin_max_previews_in_progress.add(key)
+    try:
+        threading.Thread(
+            target=_send_max_preview_to_admin, args=(int(admin_id), dict(record)),
+            name=f"max-preview-{key[1]}", daemon=True,
+        ).start()
+    except Exception:
+        with _admin_max_preview_lock:
+            _admin_max_previews_in_progress.discard(key)
+        raise
+    return True
+
+
 def _resend_sent_parser_record(record, copy_message=None):
     """Copy a parsed post back to its Telegram destination and track the copy."""
     record = record if isinstance(record, dict) else {}
@@ -12874,43 +12959,19 @@ def admin_callbacks(call):
             bot.answer_callback_query(call.id, "Исходное сообщение MAX больше не найдено", show_alert=True)
             return
         try:
-            queued = remove_message_cache_entry_for_reparse(
-                int(record.get("chat_id") or 0), record,
-            )
-        except Exception as error:
-            queued = False
-            debug_logger.exception(
-                "ADMIN_MAX_MESSAGE_REFRESH_QUEUE_FAILED admin_id=%s record_id=%s",
-                call.from_user.id, record_id,
-            )
-        if not queued:
-            bot.answer_callback_query(
-                call.id,
-                "Не удалось поставить повторный разбор. Для старой записи MAX не сохранились данные источника.",
-                show_alert=True,
-            )
+            started = _start_admin_max_preview(int(call.from_user.id), record)
+        except Exception:
+            debug_logger.exception("ADMIN_MAX_PREVIEW_START_FAILED admin_id=%s record_id=%s",
+                                   call.from_user.id, record_id)
+            bot.answer_callback_query(call.id, "Не удалось запустить проверку.", show_alert=True)
             return
-        bot.answer_callback_query(call.id, "🔄 Запросил новый разбор из MAX")
-        debug_logger.info(
-            "ADMIN_MAX_MESSAGE_REFRESH_REQUESTED admin_id=%s record_id=%s chat_id=%s source_id=%s",
-            call.from_user.id, record_id, record.get("chat_id"), record.get("source_id"),
+        bot.answer_callback_query(
+            call.id,
+            "🔄 Получаю сообщение из MAX в ЛС" if started else "Проверка уже выполняется.",
         )
-        try:
-            bot.send_message(
-                call.message.chat.id,
-                "🔄 Запросил повторный разбор выбранного сообщения из MAX. "
-                "Когда парсер снова найдёт его, он отправит обновлённую версию в целевой чат. "
-                "Старая копия останется в истории.",
-                **NO_PREVIEW,
-            )
-        except Exception as error:
-            debug_logger.warning(
-                "ADMIN_MAX_MESSAGE_REFRESH_NOTIFY_FAILED admin_id=%s record_id=%s error_type=%s",
-                call.from_user.id, record_id, type(error).__name__,
-            )
-        _show_admin_view_record(
-            call.message.chat.id, call.message.message_id, record, page=page
-        )
+        if started:
+            debug_logger.info("ADMIN_MAX_PREVIEW_REQUESTED admin_id=%s record_id=%s chat_id=%s",
+                              call.from_user.id, record_id, record.get("chat_id"))
     elif action.startswith("admin_view_reparse_"):
         if (
             not call.message
