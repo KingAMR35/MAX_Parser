@@ -239,6 +239,7 @@ _button_refresh_pending = set()
 _button_refresh_running = set()
 _max_send_button_cleanup_done = set()
 _max_send_button_cleanup_times = {}
+_max_send_button_disabled_reasons = {}
 max_outbound_suppressions = {}
 max_outbound_suppressions_lock = threading.RLock()
 project_access_message_ids = {}
@@ -711,7 +712,7 @@ def _record_bot_sent_group_messages(destination_chat_id, message_ids, preview, h
 
 def _record_parser_sent_post(
     chat_id: int, post: dict, message_ids, partial=False, captioned=False,
-    text_sent=False, destination_chat_id=None,
+    text_sent=False, destination_chat_id=None, button_message_ids=None,
 ):
     ids = []
     for value in message_ids or []:
@@ -784,6 +785,7 @@ def _record_parser_sent_post(
         "source_id_is_index": bool(post.get("source_id_is_index")),
         "is_outgoing": bool(post.get("is_outgoing")),
         "max_button_managed": True,
+        "button_message_ids": [int(value) for value in (button_message_ids or [])],
         "name": str(post.get("name") or "")[:100],
         "date": str(post.get("date") or "")[:32],
         "time": str(post.get("time") or "")[:24],
@@ -1549,6 +1551,20 @@ def _telegram_call(fn, *args, **kwargs):
             result = fn(*args, **kwargs)
         except Exception as e:
             text = str(e)
+            # Retry without the action only when Telegram explicitly rejects
+            # the keyboard. Network errors may have delivered the message.
+            if injected_inline_button and any(marker in text.casefold() for marker in (
+                "button_url_invalid", "button_data_invalid", "buttons_are_invalid",
+                "inline keyboard", "inline_keyboard", "button url",
+            )):
+                debug_logger.warning(
+                    "MAX_SEND_BUTTON_SEND_REJECTED destination_chat_id=%s error=%s",
+                    destination_key, log_preview(text, 180),
+                )
+                kwargs.pop("reply_markup", None)
+                injected_inline_button = False
+                attempt += 1
+                continue
             attempt += 1
             ctx = getattr(_send_context, "current", None)
             if ctx is not None:
@@ -1963,14 +1979,55 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
     if caption_pending:
         _telegram_call(bot.send_message,destination_chat_id,msg_text,**NO_PREVIEW)
 
+def _finish_parser_send_keyboard(chat_id, destination_chat_id, latest_message_id, attached_ids, keyboard):
+    """Keep the keyboard on the final message, including media-group sends."""
+    attached_ids = {int(value) for value in attached_ids}
+    if latest_message_id not in attached_ids:
+        try:
+            # sendMediaGroup cannot include reply_markup. Edit its final item.
+            bot.edit_message_reply_markup(
+                destination_chat_id, latest_message_id, reply_markup=keyboard,
+            )
+        except Exception as error:
+            if "message is not modified" not in str(error).casefold():
+                debug_logger.warning(
+                    "MAX_SEND_BUTTON_FINAL_ATTACH_FAILED chat_id=%s message_id=%s error=%s",
+                    chat_id, latest_message_id, log_preview(error, 180),
+                )
+                # Keep any earlier keyboard until reconciliation can attach the last one.
+                return sorted(attached_ids)
+        attached_ids.add(latest_message_id)
+    for message_id in attached_ids - {latest_message_id}:
+        if _clear_max_send_anchor(chat_id, destination_chat_id, message_id):
+            attached_ids.discard(message_id)
+        else:
+            debug_logger.warning(
+                "MAX_SEND_BUTTON_INTERMEDIATE_CLEANUP_FAILED chat_id=%s message_id=%s",
+                chat_id, message_id,
+            )
+    return sorted(attached_ids)
+
+
 def _send_post(
     chat_id: int, post: dict, destination_chat_id=None, force_reparse=False
 ) -> tuple[bool, int | None]:
     destination_chat_id = int(destination_chat_id or chat_id)
     post_id = str(post.get("source_id") or post.get("idx") or "?")
-    # Attach the single button after the post is recorded and the destination
-    # has been reconciled. Individual sends must never create their own buttons.
+    # Include the action in the initial Telegram request when possible. A later
+    # reconciliation keeps it only on the last incoming message.
     button_keyboard = None
+    if not post.get("is_outgoing"):
+        try:
+            button_chat = get_chat_by_id(chat_id)
+            if _max_send_button_is_eligible(button_chat):
+                linked_destination = int(button_chat.get("destination_chat_id") or chat_id)
+                if linked_destination == destination_chat_id:
+                    button_keyboard = _public_max_send_button_keyboard(chat_id)
+        except Exception as error:
+            debug_logger.warning(
+                "MAX_SEND_BUTTON_PREPARE_FAILED chat_id=%s error_type=%s",
+                chat_id, type(error).__name__,
+            )
     context = {
         "chat_id": chat_id,
         "destination_chat_id": destination_chat_id,
@@ -2005,10 +2062,16 @@ def _send_post(
     try:
         _send_post_impl(chat_id, post, destination_chat_id=destination_chat_id)
         if context["message_ids"]:
+            if button_keyboard is not None:
+                context["inline_button_message_ids"] = _finish_parser_send_keyboard(
+                    chat_id, destination_chat_id, int(context["message_ids"][-1]),
+                    context["inline_button_message_ids"], button_keyboard,
+                )
             _record_parser_sent_post(
                 chat_id, post, context["message_ids"],
                 captioned=context["caption_sent"], text_sent=context["text_sent"],
                 destination_chat_id=destination_chat_id,
+                button_message_ids=context["inline_button_message_ids"],
             )
             sent_record_saved = True
         if post.get("poll") and context["message_ids"]:
@@ -2029,19 +2092,6 @@ def _send_post(
             context["message_ids"] or "<none>", context["suppressed_media"]
         )
         latest_message_id = int(context["message_ids"][-1]) if context["message_ids"] else None
-        for message_id in context["inline_button_message_ids"]:
-            if latest_message_id and int(message_id) == latest_message_id:
-                continue
-            try:
-                bot.edit_message_reply_markup(
-                    destination_chat_id, int(message_id), reply_markup=None
-                )
-            except Exception as button_cleanup_error:
-                if "message is not modified" not in str(button_cleanup_error).lower():
-                    debug_logger.info(
-                        "MAX_SEND_BUTTON_INTERMEDIATE_CLEANUP_FAILED chat_id=%s message_id=%s error_type=%s",
-                        chat_id, message_id, type(button_cleanup_error).__name__,
-                    )
         return result != "no_telegram_payload", latest_message_id
     except Exception as exc:
         if context["message_ids"] and not sent_record_saved:
@@ -2049,6 +2099,7 @@ def _send_post(
                 chat_id, post, context["message_ids"], partial=True,
                 captioned=context["caption_sent"], text_sent=context["text_sent"],
                 destination_chat_id=destination_chat_id,
+                button_message_ids=context["inline_button_message_ids"],
             )
         debug_logger.exception(
             "POST_SEND_COMPLETE chat_id=%s source_id=%s result=failed api_ok=%s api_errors=%s error=%s",
@@ -7391,10 +7442,8 @@ def _delete_chat_everywhere(chat_id):
         destination_chat_id = int(chat.get("destination_chat_id") or chat_id)
         button_message_id = chat.get("max_send_button_message_id")
         if button_message_id:
-            try:
-                bot.delete_message(destination_chat_id, int(button_message_id))
-            except Exception:
-                pass
+            # The keyboard lives on a forwarded message; preserve that message.
+            _clear_max_send_anchor(chat_id, destination_chat_id, button_message_id)
         delete_chat(chat_id)
         clear_chat_cache(chat_id)
         with PARSE_DIAGNOSTICS_LOCK:
@@ -8099,37 +8148,36 @@ def _answer_public_max_send_action(call, *args, **kwargs):
         bot.answer_callback_query(callback_id, *args, **kwargs)
 
 
-def _max_send_button_is_eligible(chat):
-    source_is_confirmed_channel = bool(
-        chat
-        and chat.get("max_source_type") == "channel"
-        and (
-            chat.get("max_source_type_verified")
-            or chat.get("max_source_type_manual")
-        )
-    )
-    if (
-        not chat
-        or not chat.get("is_active")
-        or not chat.get("max_url")
-        or source_is_confirmed_channel
-        or not os.path.exists(_session_path_for_chat(chat))
+def _max_send_button_disabled_reason(chat):
+    if not chat:
+        return "missing_connection"
+    if not chat.get("is_active"):
+        return "connection_inactive"
+    if not chat.get("max_url"):
+        return "missing_max_url"
+    if chat.get("max_source_type") == "channel" and (
+        chat.get("max_source_type_verified") or chat.get("max_source_type_manual")
     ):
-        return False
+        return "max_channel"
+    if not os.path.exists(_session_path_for_chat(chat)):
+        return "session_file_missing"
     owner_id = int(chat.get("owner_id") or 0)
     if owner_id and _user_needs_subscription(owner_id, chat.get("account_mode") or "self"):
-        return False
+        return "subscription_inactive"
     destination_type = str(chat.get("destination_type") or "group")
     try:
         destination_chat_id = int(chat.get("destination_chat_id") or chat["chat_id"])
     except (KeyError, TypeError, ValueError):
-        return False
-    # The persisted destination type is established when the user connects the
-    # Telegram target. Avoid hiding the button when a transient getChat request
-    # fails; actual access is rechecked when the button is used.
+        return "invalid_destination"
     if destination_type == "private":
-        return bool(owner_id and destination_chat_id == owner_id)
-    return destination_type in {"group", "supergroup"}
+        return None if owner_id and destination_chat_id == owner_id else "private_owner_mismatch"
+    if destination_type not in {"group", "supergroup"}:
+        return "unsupported_destination_type"
+    return None
+
+
+def _max_send_button_is_eligible(chat):
+    return _max_send_button_disabled_reason(chat) is None
 
 
 def _sync_send_to_max_command_menu(chat_id, chat=None, force_disabled=False):
@@ -8217,7 +8265,7 @@ def _parser_anchors_for_destination(destination_chat_id, eligible_chat_ids):
             ids = [int(value) for value in record.get("message_ids") or []]
             if source_id not in eligible_chat_ids or destination != int(destination_chat_id) or not ids:
                 continue
-            if is_max_outbound_post({
+            if not record.get("max_button_managed") and is_max_outbound_post({
                 "source_id": record.get("source_id"),
                 "source_id_is_index": record.get("source_id_is_index"),
                 "name": record.get("name"), "text": record.get("full_text"),
@@ -8276,7 +8324,14 @@ def _sync_max_send_button(chat_id, anchor_message_id=None, destination_chat_id=N
         chat = get_chat_by_id(chat_id)
         if not chat:
             return False
-        _sync_send_to_max_command_menu(chat_id, chat)
+        try:
+            _sync_send_to_max_command_menu(chat_id, chat)
+        except Exception as error:
+            # A command-menu failure must not prevent the message keyboard.
+            debug_logger.warning(
+                "SEND_TO_MAX_COMMAND_MENU_SYNC_FAILED chat_id=%s error_type=%s",
+                chat_id, type(error).__name__,
+            )
         destination_chat_id = int(destination_chat_id or chat.get("destination_chat_id") or chat_id)
         destination_type = str(chat.get("destination_type") or "group")
         try:
@@ -8296,17 +8351,23 @@ def _sync_max_send_button(chat_id, anchor_message_id=None, destination_chat_id=N
         if not any(int(item.get("chat_id") or 0) == chat_id for item in scoped):
             scoped.append(chat)
         eligible = {int(item["chat_id"]) for item in scoped if _max_send_button_is_eligible(item)}
+        if not eligible:
+            reason = _max_send_button_disabled_reason(chat)
+            if _max_send_button_disabled_reasons.get(chat_id) != reason:
+                _max_send_button_disabled_reasons[chat_id] = reason
+                debug_logger.info("MAX_SEND_BUTTON_DISABLED chat_id=%s reason=%s", chat_id, reason)
+        else:
+            _max_send_button_disabled_reasons.pop(chat_id, None)
         anchors = _parser_anchors_for_destination(destination_chat_id, eligible)
-        if not anchors:
-            # Older installations may still have the saved button anchor but
-            # no sent-message history. Restore it without a new MAX message.
-            for candidate in scoped:
-                source_id = int(candidate.get("chat_id") or 0)
-                saved_id = int(candidate.get("max_send_button_message_id") or 0)
-                if (source_id in eligible and saved_id > 0
-                        and not _sent_record_is_outgoing_anchor(source_id, destination_chat_id, saved_id)):
-                    anchors.append((saved_id, source_id))
-            anchors.sort(reverse=True)
+        # A saved anchor can be newer than the local history after a restore
+        # or migration. Include both sources of evidence before choosing.
+        for candidate in scoped:
+            source_id = int(candidate.get("chat_id") or 0)
+            saved_id = int(candidate.get("max_send_button_message_id") or 0)
+            if (source_id in eligible and saved_id > 0
+                    and not _sent_record_is_outgoing_anchor(source_id, destination_chat_id, saved_id)):
+                anchors.append((saved_id, source_id))
+        anchors = sorted(set(anchors), reverse=True)
         winner = None
         for target_id, source_id in anchors:
             try:
@@ -8347,6 +8408,7 @@ def _sync_max_send_button(chat_id, anchor_message_id=None, destination_chat_id=N
         if winner:
             target_id, source_id = winner
             set_max_send_button_message_id(source_id, target_id)
+            _remove_tracked_max_send_buttons(destination_chat_id, target_id)
             _remove_legacy_max_send_buttons(destination_chat_id, target_id)
             debug_logger.info("MAX_SEND_BUTTON_ATTACHED chat_id=%s destination_chat_id=%s message_id=%s",
                               source_id, destination_chat_id, target_id)
@@ -8359,6 +8421,42 @@ def _sync_max_send_button_after_scan(chat_id):
         _sync_max_send_button(chat_id)
     except Exception as error:
         debug_logger.warning("MAX_SEND_BUTTON_SCAN_SYNC_FAILED chat_id=%s error_type=%s", chat_id, type(error).__name__)
+
+
+def _remove_tracked_max_send_buttons(destination_chat_id, target_id):
+    """Clear only keyboards known to have been attached by this bot."""
+    destination_chat_id = int(destination_chat_id)
+    target_id = int(target_id)
+    snapshot = _sent_parser_records_snapshot()
+    removed = set()
+    for record in snapshot:
+        try:
+            if int(record.get("destination_chat_id") or record.get("chat_id") or 0) != destination_chat_id:
+                continue
+            for value in record.get("button_message_ids") or []:
+                message_id = int(value)
+                if message_id != target_id and message_id not in removed:
+                    if _clear_max_send_anchor(record.get("chat_id"), destination_chat_id, message_id):
+                        removed.add(message_id)
+        except (TypeError, ValueError):
+            continue
+    if not removed:
+        return
+    with _sent_parser_messages_lock:
+        changed = False
+        for index, record in enumerate(_sent_parser_messages):
+            try:
+                if int(record.get("destination_chat_id") or record.get("chat_id") or 0) != destination_chat_id:
+                    continue
+                ids = record.get("button_message_ids") or []
+                remaining = [value for value in ids if int(value) not in removed]
+            except (TypeError, ValueError):
+                continue
+            if len(remaining) != len(ids):
+                _sent_parser_messages[index] = dict(record, button_message_ids=remaining)
+                changed = True
+        if changed:
+            _save_sent_parser_messages_locked()
 
 
 def _remove_legacy_max_send_buttons(destination_chat_id, target_id):

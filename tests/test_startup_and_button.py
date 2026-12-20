@@ -113,6 +113,8 @@ class ButtonAndJobTests(unittest.TestCase):
             _clear_max_send_anchor=lambda source, dest, mid: events.append(("clear", mid)) or True,
             set_max_send_button_message_id=lambda source, mid: events.append(("save", mid)),
             _remove_legacy_max_send_buttons=lambda *_: None,
+            _remove_tracked_max_send_buttons=lambda *_: None,
+            _max_send_button_disabled_reasons={},
             _sent_record_is_outgoing_anchor=lambda *_: False, bot=Bot(),
         )
         return scope, events
