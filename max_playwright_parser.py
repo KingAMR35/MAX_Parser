@@ -510,6 +510,32 @@ def _build_message_baseline(messages: list[dict], initial_candidates: list[dict]
     }
 
 
+def _select_initial_max_messages(messages: list[dict], chat_id: int):
+    """Select bounded recent history without replaying previously delivered rows."""
+    recent, baseline = [], []
+    known = 0
+    for candidate in messages:
+        if _is_forced_reparse_message(candidate, chat_id):
+            recent.append(candidate)
+        elif not _is_yesterday_or_today(candidate):
+            baseline.append(candidate)
+        elif (
+            _message_can_be_prefiltered(candidate, chat_id)
+            and not is_new_message(_message_cache_stub(candidate), chat_id=chat_id)
+        ):
+            known += 1
+            baseline.append(candidate)
+        else:
+            recent.append(candidate)
+    forced = [item for item in recent if _is_forced_reparse_message(item, chat_id)]
+    ordinary = [item for item in recent if not _is_forced_reparse_message(item, chat_id)]
+    slots = max(0, MAX_INITIAL_MESSAGES_TO_DELIVER - len(forced))
+    kept_ids = {id(item) for item in [*(ordinary[-slots:] if slots else []), *forced]}
+    selected = [item for item in messages if id(item) in kept_ids]
+    baseline.extend(item for item in recent if id(item) not in kept_ids)
+    return selected, baseline, known
+
+
 def _baseline_for_connection_generation(baseline: dict, generation: str):
     """Reset only when a known connection generation has actually changed."""
     state = dict(baseline or {})
@@ -5425,19 +5451,20 @@ def _download_document_from_message_card(page, context, msg: dict, chat_id: int 
 
 def _open_exact_photo_viewer_candidate_urls(
     page, msg: dict, target_url: str, chat_id: int = 0
-) -> list[str]:
+) -> tuple[list[str], bool]:
     """Open one image from this exact message and read only its viewer image URLs.
 
     This never collects page-wide resources: it returns URLs only from the viewer
     opened by clicking the matched image in this message card. A successful return
-    leaves the viewer open so blob URLs can be fetched before the caller closes it.
+    leaves the viewer open so blob URLs or the original can be downloaded before
+    the caller closes it. The second result indicates whether we clicked.
     """
     clicked = False
     original_url = ""
     try:
         card = _strict_message_card_locator(page, msg)
         if card.count() == 0:
-            return []
+            return [], False
         original_url = str(page.url or "")
         # A previous/open viewer would make the source ambiguous; fail closed.
         viewer_already_open = page.evaluate(r"""() => {
@@ -5448,7 +5475,7 @@ def _open_exact_photo_viewer_candidate_urls(
             });
         }""")
         if viewer_already_open:
-            return []
+            return [], False
         card.scroll_into_view_if_needed(timeout=1200)
         matches = card.locator("img").evaluate_all(
             r"""(images, target) => {
@@ -5474,7 +5501,7 @@ def _open_exact_photo_viewer_candidate_urls(
         )
         match = next((item for item in matches if item.get("matched")), None)
         if not match:
-            return []
+            return [], False
 
         image = card.locator("img").nth(int(match["index"]))
         image.scroll_into_view_if_needed(timeout=800)
@@ -5535,12 +5562,9 @@ def _open_exact_photo_viewer_candidate_urls(
             return pool[0].urls.slice(0,12).map(item=>item.url);
         }""")
         urls = [str(value).strip() for value in (result or []) if str(value).strip()]
-        if urls:
-            return urls
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(100)
-        clicked = False
-        return []
+        # Some MAX viewers expose a download button but no image URL. Leave
+        # the viewer open so the caller can try its scoped download control.
+        return urls, True
     except Exception as exc:
         debug_logger.info(
             "MAX_SCOPED_PHOTO_VIEWER_UNAVAILABLE chat_id=%s source_id=%s error=%s",
@@ -5552,7 +5576,7 @@ def _open_exact_photo_viewer_candidate_urls(
                 page.wait_for_timeout(100)
             except Exception:
                 pass
-        return []
+        return [], False
 
 
 def _download_open_photo_original(page, target_data: bytes, chat_id: int, source_id) -> dict | None:
@@ -6806,6 +6830,10 @@ def _find_max_preview_row(rows, record):
         return None
     matches = []
     for row in rows:
+        if source_id and record.get("source_id_is_index") is False:
+            row_id = str(row.get("data_message_id") or row.get("mid") or "").strip()
+            if row_id and row_id != source_id:
+                continue
         if not same_metadata(row):
             continue
         if record.get("has_media") and not any(row.get(key) for key in (
@@ -6822,19 +6850,31 @@ def _find_max_preview_row(rows, record):
     return matches[0] if matches else None
 
 
-def _preview_media_matches_record(post, record):
-    """Verify media-only index rows against the saved attachment identity."""
+def _preview_media_matches_record(post, record, matched_row=None):
+    """Verify the selected row even when MAX serves a different photo rendition."""
     if not record.get("has_media"):
         return True
     media = post.get("media_files") or []
     if not media:
         return False
+    # Check the attachment kinds before accepting an ID or a rendition hash.
+    expected_types = {}
+    for detail in record.get("media_details") or []:
+        if isinstance(detail, dict):
+            kind = str(detail.get("type") or "").casefold()
+            if kind in {"image", "video", "video_note", "voice", "audio", "document", "sticker", "animation"}:
+                expected_types[kind] = expected_types.get(kind, 0) + 1
+    actual_types = {}
+    for item in media:
+        if isinstance(item, dict):
+            kind = str(item.get("type") or "").casefold()
+            actual_types[kind] = actual_types.get(kind, 0) + 1
+    if any(actual_types.get(kind, 0) < count for kind, count in expected_types.items()):
+        return False
     # A true MAX message ID is sufficient. Positional IDs are not.
     if record.get("source_id_is_index") is False and not post.get("source_id_is_index"):
         if str(record.get("source_id") or "") == str(post.get("source_id") or ""):
             return True
-    if str(record.get("full_text") or "").strip():
-        return True
     hashes = set(str(value) for value in record.get("media_hashes") or [])
     hashes.update(str(value) for value in record.get("media_visual_hashes") or [])
     for item in media:
@@ -6848,11 +6888,21 @@ def _preview_media_matches_record(post, record):
             for value in hashes
         ):
             return True
-    # Older records may only have a byte hash of a compressed thumbnail.
-    # The caller already required exactly one row with this author and minute.
-    if not record.get("media_visual_hashes"):
-        name = normalize_for_hash(str(record.get("name") or "")).casefold()
-        return bool(name and name != "аноним" and record.get("date") and record.get("time"))
+    # MAX may crop a thumbnail or change its compression when opening the
+    # viewer. A byte hash and even a perceptual hash can then differ. The
+    # selector must already have found exactly one row in the requested chat
+    # with the same author, date, minute and text. Never trust a DOM index.
+    name = normalize_for_hash(str(record.get("name") or "")).casefold()
+    date = str(record.get("date") or "").strip()
+    time_text = str(record.get("time") or "").strip()
+    if (
+        matched_row is not None
+        and (name not in {"", "аноним"} or bool(str(record.get("full_text") or "").strip()))
+        and date and re.fullmatch(r"\d{1,2}:\d{2}(?:\s*[AP]M)?", time_text, re.I)
+        and "full_text" in record
+        and _find_max_preview_row([matched_row], record) is not None
+    ):
+        return True
     return False
 
 
@@ -7328,6 +7378,15 @@ def parse_max_group_media(
                     function dateText(value) {
                         const text = clean(value);
                         if (!text || text.length > 40) return "";
+                        // MAX often omits the year in date separators. Treat a
+                        // date in the future as the previous year's occurrence
+                        // so December 31 is still "yesterday" on January 1.
+                        const yearForPastDay = (day, month) => {
+                            const now = new Date();
+                            const candidate = new Date(now.getFullYear(), month - 1, day);
+                            const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+                            return now.getFullYear() - (candidate > today ? 1 : 0);
+                        };
                         let m = text.match(/^\s*(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})\s*$/);
                         if (m) return `${m[1].padStart(2,"0")}.${m[2].padStart(2,"0")}.${m[3]}`;
                         if (/^\d{4}-\d{2}-\d{2}T/.test(text)) {
@@ -7335,11 +7394,11 @@ def parse_max_group_media(
                             if (!Number.isNaN(absoluteDate.getTime())) return `${String(absoluteDate.getDate()).padStart(2,"0")}.${String(absoluteDate.getMonth()+1).padStart(2,"0")}.${absoluteDate.getFullYear()}`;
                         }
                         m = text.match(/^\s*(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+(\d{4}))?\s*$/i);
-                        if (m) return `${m[1].padStart(2,"0")}.${String(months[m[2].toLowerCase()]).padStart(2,"0")}.${m[3] || new Date().getFullYear()}`;
+                        if (m) return `${m[1].padStart(2,"0")}.${String(months[m[2].toLowerCase()]).padStart(2,"0")}.${m[3] || yearForPastDay(Number(m[1]), months[m[2].toLowerCase()])}`;
                         m = text.match(/^\s*(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+(\d{4}))?\s*$/i);
-                        if (m) return `${m[1].padStart(2,"0")}.${String(months[m[2].toLowerCase()]).padStart(2,"0")}.${m[3] || new Date().getFullYear()}`;
+                        if (m) return `${m[1].padStart(2,"0")}.${String(months[m[2].toLowerCase()]).padStart(2,"0")}.${m[3] || yearForPastDay(Number(m[1]), months[m[2].toLowerCase()])}`;
                         m = text.match(/^\s*(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:,?\s+(\d{4}))?\s*$/i);
-                        if (m) return `${String(m[2]).padStart(2,"0")}.${String(months[m[1].toLowerCase()]).padStart(2,"0")}.${m[3] || new Date().getFullYear()}`;
+                        if (m) return `${String(m[2]).padStart(2,"0")}.${String(months[m[1].toLowerCase()]).padStart(2,"0")}.${m[3] || yearForPastDay(Number(m[2]), months[m[1].toLowerCase()])}`;
                         m = text.match(/^\s*(\d{4})-(\d{2})-(\d{2})(?:T.*)?\s*$/);
                         if (m) return `${m[3]}.${m[2]}.${m[1]}`;
                         if (/^(сегодня|today)$/i.test(text)) {
@@ -9561,128 +9620,27 @@ def parse_max_group_media(
             if len(all_messages) != 1:
                 raise RuntimeError("MAX_PREVIEW_MESSAGE_AMBIGUOUS")
         elif first_connection:
-            # Persist the boundary independently of delivery cache entries.
-            # Otherwise an empty/failed initial batch makes every polling cycle
-            # look like a first connection and replays the same three posts.
-            has_legacy_cache = bool(
-                message_cache_by_chat.get(chat_id)
-                or message_signatures_by_chat.get(chat_id)
+            # A new connection or renewed session may retain a delivery cache.
+            # Only consider today and yesterday, and never replay known rows.
+            # Keep the existing five-message limit for initial catch-up.
+            initial_candidates, baseline_messages, migrated_known = _select_initial_max_messages(
+                all_messages, chat_id
             )
-            cached_source_ids = []
-            migrated_known = 0
-            if has_legacy_cache:
-                cached_hashes = message_cache_by_chat.get(chat_id, set())
-                for candidate in all_messages:
-                    source_id = str(candidate.get("source_id") or "").strip()
-                    if (
-                        source_id
-                        and not candidate.get("source_id_is_index")
-                        and re.fullmatch(r"-?\d+", source_id)
-                        and get_legacy_message_hash(_message_cache_stub(candidate)) in cached_hashes
-                    ):
-                        cached_source_ids.append(int(source_id))
-
-            if cached_source_ids:
-                # Upgrade an existing cache without replaying history, while
-                # only catching up messages from today and yesterday.
-                migration_boundary = _build_message_baseline(all_messages, [])
-                migration_boundary["high_water_id"] = max(cached_source_ids)
-                # This boundary is based on the last known ID, not on all rows
-                # currently visible during the migration.
-                migration_boundary["older_keys"] = []
-                migration_boundary["boundary_datetime"] = ""
-                baseline_messages = []
-                migrated_new = []
-                for candidate in all_messages:
-                    if _message_is_before_initial_boundary(candidate, migration_boundary, chat_id):
-                        mark_message_seen(_message_cache_stub(candidate), chat_id=chat_id)
-                        baseline_messages.append(candidate)
-                    elif (
-                        _message_can_be_prefiltered(candidate, chat_id)
-                        and not is_new_message(_message_cache_stub(candidate), chat_id=chat_id)
-                    ):
-                        migrated_known += 1
-                    elif _is_forced_reparse_message(candidate, chat_id):
-                        migrated_new.append(candidate)
-                    elif _is_yesterday_or_today(candidate):
-                        migrated_new.append(candidate)
-                    else:
-                        mark_message_seen(_message_cache_stub(candidate), chat_id=chat_id)
-                        baseline_messages.append(candidate)
-                forced_migrated = [
-                    candidate for candidate in migrated_new
-                    if _is_forced_reparse_message(candidate, chat_id)
-                ]
-                ordinary_migrated = [
-                    candidate for candidate in migrated_new
-                    if not _is_forced_reparse_message(candidate, chat_id)
-                ]
-                slots = max(0, MAX_INITIAL_MESSAGES_TO_DELIVER - len(forced_migrated))
-                capped_history = ordinary_migrated[:-slots] if slots and len(ordinary_migrated) > slots else (
-                    ordinary_migrated if slots == 0 else []
-                )
-                if capped_history:
-                    for baseline_msg in capped_history:
-                        mark_message_seen(_message_cache_stub(baseline_msg), chat_id=chat_id)
-                    baseline_messages.extend(capped_history)
-                ordinary_migrated = ordinary_migrated[-slots:] if slots else []
-                kept_ids = {id(candidate) for candidate in [*ordinary_migrated, *forced_migrated]}
-                migrated_new = [candidate for candidate in all_messages if id(candidate) in kept_ids]
-                initial_candidates = migrated_new
-                baseline_state = _build_message_baseline(all_messages, initial_candidates)
-                baseline_state["high_water_id"] = max(cached_source_ids)
-            elif has_legacy_cache:
-                # If old cache entries cannot be matched to the visible stable
-                # IDs, prefer a quiet baseline over risking a replay of history.
-                initial_candidates = [
-                    candidate for candidate in all_messages
-                    if _is_forced_reparse_message(candidate, chat_id)
-                ]
-                baseline_messages = [
-                    candidate for candidate in all_messages
-                    if not _is_forced_reparse_message(candidate, chat_id)
-                ]
+            # Do not establish a boundary from an empty or not-yet-loaded feed.
+            if all_messages:
                 for baseline_msg in baseline_messages:
                     mark_message_seen(_message_cache_stub(baseline_msg), chat_id=chat_id)
                 baseline_state = _build_message_baseline(all_messages, initial_candidates)
-            else:
-                # On first startup only replay the current and previous MAX
-                # calendar day. Older and undated history becomes the baseline.
-                recent_candidates = [
-                    candidate for candidate in all_messages
-                    if _is_yesterday_or_today(candidate)
-                    or _is_forced_reparse_message(candidate, chat_id)
-                ]
-                forced_candidates = [
-                    candidate for candidate in recent_candidates
-                    if _is_forced_reparse_message(candidate, chat_id)
-                ]
-                ordinary_candidates = [
-                    candidate for candidate in recent_candidates
-                    if not _is_forced_reparse_message(candidate, chat_id)
-                ]
-                initial_slots = max(0, MAX_INITIAL_MESSAGES_TO_DELIVER - len(forced_candidates))
-                ordinary_candidates = ordinary_candidates[-initial_slots:] if initial_slots else []
-                initial_candidate_ids = {id(candidate) for candidate in [*ordinary_candidates, *forced_candidates]}
-                initial_candidates = [
-                    candidate for candidate in all_messages if id(candidate) in initial_candidate_ids
-                ]
-                baseline_messages = [
-                    candidate for candidate in all_messages
-                    if id(candidate) not in initial_candidate_ids
-                ]
-                for baseline_msg in baseline_messages:
-                    mark_message_seen(_message_cache_stub(baseline_msg), chat_id=chat_id)
-                baseline_state = _build_message_baseline(all_messages, initial_candidates)
-            if current_generation:
-                baseline_state["connection_generation"] = current_generation
-            with MESSAGE_CACHE_LOCK:
-                message_baseline_by_chat[chat_id] = baseline_state
-            save_message_cache()
+                if current_generation:
+                    baseline_state["connection_generation"] = current_generation
+                with MESSAGE_CACHE_LOCK:
+                    message_baseline_by_chat[chat_id] = baseline_state
+                save_message_cache()
             all_messages = initial_candidates
             debug_logger.info(
-                "MAX_FIRST_CONNECTION_BASELINE chat_id=%s legacy_cache=%s history_marked=%s known=%s initial_delivery=%s date_window=yesterday_today high_water_id=%s",
-                chat_id, has_legacy_cache, len(baseline_messages), migrated_known, len(all_messages),
+                "MAX_FIRST_CONNECTION_BASELINE chat_id=%s history_marked=%s known=%s "
+                "initial_delivery=%s date_window=yesterday_today high_water_id=%s",
+                chat_id, len(baseline_messages), migrated_known, len(all_messages),
                 baseline_state.get("high_water_id"),
             )
         else:
@@ -9690,8 +9648,15 @@ def parse_max_group_media(
             prefiltered = 0
             history_marked = 0
             outside_catchup_window = 0
+            initial_keys = set(baseline_state.get("initial_keys") or [])
             for candidate in all_messages:
-                if _is_older_than_uncached_window(candidate, chat_id=chat_id):
+                # A yesterday message selected during connection may be older
+                # than 36 hours by the time a failed delivery is retried.
+                selected_initial = (
+                    _message_baseline_identity(candidate) in initial_keys
+                    and _is_yesterday_or_today(candidate)
+                )
+                if not selected_initial and _is_older_than_uncached_window(candidate, chat_id=chat_id):
                     mark_message_seen(_message_cache_stub(candidate), chat_id=chat_id)
                     outside_catchup_window += 1
                     continue
@@ -9814,9 +9779,8 @@ def parse_max_group_media(
             non_image_urls = set()
             for candidate_group in image_candidate_groups:
                 best_image = None
-                # Prefer MAX's own viewer rendition when pixel dimensions tie.
-                # It can be visibly clearer than the in-chat WebP thumbnail even
-                # when both have the same dimensions and the viewer file is smaller.
+                # Prefer the verified original download. Other renditions are
+                # ranked by resolution and detail when no original is available.
                 best_image_rank = (0, 0, 0, 0, 0, 0)
                 best_image_source = "card"
                 candidate_renditions = []
@@ -9861,11 +9825,11 @@ def parse_max_group_media(
                     source_name = "download" if from_viewer == "download" else "viewer" if from_viewer else "card"
                     candidate_renditions.append((source_name, rank[1], rank[2], len(media.get("bytes") or b"")))
                     source_priority = 2 if from_viewer == "download" else int(bool(from_viewer))
-                    # Prefer resolution, then the verified original download.
-                    # At equal resolution compare detail before compressed size.
+                    # Prefer the verified original download. Rank other
+                    # renditions by resolution and detail.
                     detail = _image_detail_score(data)
-                    selection_rank = (rank[0], rank[1], rank[2], int(source_priority == 2), detail, rank[3])
-                    if best_image is None or selection_rank > best_image_rank:
+                    selection_rank = (rank[0], int(source_priority == 2), rank[1], rank[2], detail, rank[3])
+                    if best_image is None or source_priority == 2 or selection_rank > best_image_rank:
                         best_image = media
                         best_image_rank = selection_rank
                         best_image_source = source_name
@@ -9885,21 +9849,21 @@ def parse_max_group_media(
                 for img_url in candidate_group[1:16]:
                     consider_image_candidate(img_url)
                 if best_image:
-                    viewer_urls = _open_exact_photo_viewer_candidate_urls(
+                    viewer_urls, viewer_opened = _open_exact_photo_viewer_candidate_urls(
                         page, msg, str(candidate_group[0] if candidate_group else best_image.get("url") or ""), chat_id=chat_id,
                     )
                     if viewer_urls:
                         debug_logger.info(
                             "MAX_SCOPED_PHOTO_VIEWER_CANDIDATES chat_id=%s source_id=%s count=%s current=%sx%s bytes=%s",
                             chat_id, msg.get("source_id") or msg.get("idx") or "?",
-                            len(viewer_urls), best_image_rank[1], best_image_rank[2],
+                            len(viewer_urls), best_image_rank[2], best_image_rank[3],
                             len(best_image.get("bytes") or b""),
                         )
                     else:
                         debug_logger.info(
                             "MAX_SCOPED_PHOTO_VIEWER_NO_CANDIDATES chat_id=%s source_id=%s current=%sx%s bytes=%s",
                             chat_id, msg.get("source_id") or msg.get("idx") or "?",
-                            best_image_rank[1], best_image_rank[2],
+                            best_image_rank[2], best_image_rank[3],
                             len(best_image.get("bytes") or b""),
                         )
                     try:
@@ -9924,22 +9888,22 @@ def parse_max_group_media(
                             consider_image_candidate(
                                 viewer_url, preloaded_media=viewer_media, from_viewer=True,
                             )
-                        if viewer_urls:
+                        if viewer_opened:
                             original = _download_open_photo_original(
                                 page, target_data, chat_id, msg.get("source_id") or msg.get("idx") or "?"
                             )
                             if original:
                                 consider_image_candidate("", preloaded_media=original, from_viewer="download")
                     finally:
-                        if viewer_urls:
+                        if viewer_opened:
                             try:
                                 page.keyboard.press("Escape")
                                 page.wait_for_timeout(100)
                             except Exception:
                                 pass
                 if best_image:
-                    best_image["width"] = best_image_rank[1]
-                    best_image["height"] = best_image_rank[2]
+                    best_image["width"] = best_image_rank[2]
+                    best_image["height"] = best_image_rank[3]
                     best_image["filename"] = _media_filename(
                         best_image.get("filename") or "",
                         str(best_image.get("url") or ""),
@@ -10366,7 +10330,7 @@ def parse_max_group_media(
 
             })
             parsed_post = human_posts[-1]
-            if preview_record is not None and not _preview_media_matches_record(parsed_post, preview_record):
+            if preview_record is not None and not _preview_media_matches_record(parsed_post, preview_record, msg):
                 raise RuntimeError("MAX_PREVIEW_MEDIA_NOT_VERIFIED")
             parsed_types = [m.get("type", "unknown") for m in unique_media]
             media_info = [

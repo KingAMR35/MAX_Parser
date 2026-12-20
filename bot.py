@@ -230,6 +230,13 @@ public_max_send_albums = {}
 _send_to_max_command_menu_state = {}
 _send_to_max_command_menu_lock = threading.RLock()
 _max_send_button_sync_lock = threading.RLock()
+_parse_jobs_lock = threading.Lock()
+_parse_job_locks = {}
+_requested_parse_jobs = set()
+_parse_jobs_pending = set()
+_button_refresh_lock = threading.Lock()
+_button_refresh_pending = set()
+_button_refresh_running = set()
 _max_send_button_cleanup_done = set()
 _max_send_button_cleanup_times = {}
 max_outbound_suppressions = {}
@@ -427,67 +434,59 @@ def _media_to_bytesio(media: dict) -> io.IOBase:
     return file_obj
 
 
-# Telegram recompresses sendPhoto uploads. Sending the source as a document
-# preserves its bytes; set this to "photo" for Telegram's photo presentation.
-MAX_TELEGRAM_PHOTO_MODE = os.getenv("MAX_TELEGRAM_PHOTO_MODE", "original").strip().lower()
-
-
-def _send_original_photo_as_document(destination_chat_id, media, caption=""):
-    upload = _media_to_bytesio(media)
-    filename = str(getattr(upload, "name", "") or media.get("filename") or "photo.webp")
-    options = {"visible_file_name": filename, "disable_content_type_detection": True}
-    if caption:
-        options.update(caption=caption, parse_mode="HTML")
-    return _telegram_call(bot.send_document, destination_chat_id, upload, **options)
-
-
 def _telegram_photo_upload(media: dict) -> io.IOBase:
-    """Prepare MAX images for Telegram's photo API; decode WebP to lossless PNG."""
-    source_stream = _media_to_bytesio(media)
-    filename = str(media.get("filename") or "photo")
-    stem, suffix = os.path.splitext(filename)
-    data = media.get("bytes")
-    header = bytes(data[:12]) if isinstance(data, (bytes, bytearray)) else b""
-    temp_path = str(media.get("temp_path") or "")
-    if not header and temp_path and os.path.isfile(temp_path):
-        try:
-            with open(temp_path, "rb") as source_file:
-                header = source_file.read(12)
-        except OSError:
-            pass
-    is_webp = suffix.lower() == ".webp" or (
-        len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
-    )
-    if not is_webp:
-        return source_stream
+    """Prepare a photo without adding a lossy encoding step before Telegram."""
+    from PIL import Image, ImageOps
 
-    raw = bytes(data) if isinstance(data, (bytes, bytearray)) else b""
-    if not raw and temp_path and os.path.isfile(temp_path):
-        try:
-            with open(temp_path, "rb") as image_file:
-                raw = image_file.read()
-        except OSError:
-            raw = b""
-    if not raw:
-        source_stream.seek(0)
-        raw = source_stream.read()
+    source = _media_to_bytesio(media)
+    filename = str(media.get("filename") or "photo")
+    stem = os.path.splitext(filename)[0] or "photo"
     try:
-        from PIL import Image
-        output = io.BytesIO()
-        with Image.open(io.BytesIO(raw)) as image:
+        source.seek(0)
+        with Image.open(source) as image:
             image.seek(0)
-            image.convert("RGBA" if "A" in image.getbands() else "RGB").save(
-                output, format="PNG", optimize=True
-            )
-        output.name = f"{stem or 'photo'}.png"
-        output.seek(0)
-        return output
+            fmt = (image.format or "").upper()
+            orientation = image.getexif().get(274, 1)
+            width, height = image.size
+            if (width <= 0 or height <= 0 or width + height > 10000
+                    or max(width, height) > 20 * min(width, height)):
+                raise ValueError(f"размер {width}×{height} не поддерживается Telegram как фото")
+            # Upload supported source formats unchanged when they fit the API.
+            source.seek(0, io.SEEK_END)
+            source_size = source.tell()
+            source.seek(0)
+            if fmt in {"JPEG", "PNG"} and orientation == 1 and source_size <= 10 * 1024 * 1024:
+                source.name = f"{stem}.{ 'jpg' if fmt == 'JPEG' else 'png' }"
+                return source
+            # PNG avoids an extra lossy conversion of WebP before upload.
+            # Telegram still processes sendPhoto on its own servers.
+            normalized = ImageOps.exif_transpose(image)
+            has_alpha = "A" in normalized.getbands() or "transparency" in normalized.info
+            normalized = normalized.convert("RGBA" if has_alpha else "RGB")
+            output = io.BytesIO()
+            save_options = {"optimize": True}
+            profile = image.info.get("icc_profile")
+            if profile and image.mode in {"RGB", "RGBA"}:
+                save_options["icc_profile"] = profile
+            normalized.save(output, format="PNG", **save_options)
+        if output.tell() <= 10 * 1024 * 1024:
+            output.name = f"{stem}.png"
+            output.seek(0)
+            return output
+        # A large JPEG may already fit the API limit without re-encoding.
+        source.seek(0, io.SEEK_END)
+        size = source.tell()
+        source.seek(0)
+        if fmt == "JPEG" and orientation == 1 and size <= 10 * 1024 * 1024:
+            return source
+        raise ValueError("фото превышает лимит Telegram 10 МБ после подготовки без потерь")
     except Exception as exc:
         debug_logger.warning(
-            "TELEGRAM_WEBP_PHOTO_CONVERSION_FAILED filename=%s error=%s",
+            "TELEGRAM_PHOTO_PREPARATION_FAILED filename=%s error=%s",
             filename, log_preview(exc, 180),
         )
-        raise RuntimeError(f"Не удалось преобразовать MAX WebP в Telegram-фото: {exc}") from exc
+        raise RuntimeError(f"Не удалось подготовить фотографию для Telegram: {exc}") from exc
+
 
 def _media_already_sent(media: dict, chat_id: int) -> bool:
     data = media.get("bytes")
@@ -1568,6 +1567,15 @@ def _telegram_call(fn, *args, **kwargs):
                 continue
             raise
 
+        if method_name == "send_photo":
+            sizes = getattr(result, "photo", None) or []
+            if sizes:
+                largest = max(sizes, key=lambda item: int(getattr(item, "width", 0) or 0) * int(getattr(item, "height", 0) or 0))
+                debug_logger.info(
+                    "TELEGRAM_PHOTO_RESULT destination=%s pixels=%sx%s bytes=%s",
+                    destination_key, getattr(largest, "width", 0), getattr(largest, "height", 0),
+                    getattr(largest, "file_size", None) or "<unknown>",
+                )
         ctx = getattr(_send_context, "current", None)
         if ctx is not None:
             ids = _telegram_result_ids(result)
@@ -1664,10 +1672,8 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
     special_sent = False
 
     def send_image_with_caption(media, caption=""):
-        if MAX_TELEGRAM_PHOTO_MODE == "photo":
-            options = {"caption": caption, "parse_mode": "HTML"} if caption else {}
-            return _telegram_call(bot.send_photo, destination_chat_id, _telegram_photo_upload(media), **options)
-        return _send_original_photo_as_document(destination_chat_id, media, caption)
+        options = {"caption": caption, "parse_mode": "HTML"} if caption else {}
+        return _telegram_call(bot.send_photo, destination_chat_id, _telegram_photo_upload(media), **options)
 
     def yandex_link(loc: dict) -> str:
         lat=loc.get("latitude"); lon=loc.get("longitude")
@@ -1758,7 +1764,7 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
     album_media = (
         [
             media for media in send_media
-            if (media.get("type") == "image" and MAX_TELEGRAM_PHOTO_MODE == "photo")
+            if media.get("type") == "image"
             or media.get("type") == "sticker"
             or (media.get("type") == "video" and _media_is_mp4_file(media))
         ]
@@ -1816,12 +1822,6 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
 
     for media in send_media:
         media_type=media.get("type")
-        if media_type == "image" and MAX_TELEGRAM_PHOTO_MODE != "photo":
-            caption = msg_text if caption_pending and len(msg_text) <= 1024 else ""
-            _send_original_photo_as_document(destination_chat_id, media, caption)
-            if caption:
-                caption_pending = False
-            continue
         obj = _telegram_photo_upload(media) if media_type in {"image", "sticker"} else _media_to_bytesio(media)
         filename = str(getattr(obj, "name", None) or media.get("filename") or "document.bin")
         if media_type in {"image", "sticker"}:
@@ -1931,7 +1931,7 @@ def _send_post_impl(chat_id: int, post: dict, destination_chat_id=None) -> None:
                     _telegram_call(bot.send_document,destination_chat_id,obj,visible_file_name=filename)
         except Exception as error:
             print(f"⚠️ [{chat_id}] Ошибка отправки {media_type}: {error}")
-            if media_type == "video":
+            if media_type in {"video", "image"}:
                 raise
             if media_type in {"image", "sticker", "voice", "audio", "animation"}:
                 try:
@@ -2431,6 +2431,8 @@ def _process_posts(
                 if not bool(post.get("is_outgoing")):
                     latest_sent_message_id = int(sent_message_id)
             _commit_successful_post(chat_id, post)
+            if sent_message_id and not post.get("is_outgoing"):
+                _schedule_max_send_button_sync(chat_id)
             increment_message_count(chat_id)
             new_count += 1
             diagnostic_posts.append(_diagnostic_post(post, "sent"))
@@ -2495,9 +2497,17 @@ def _process_posts(
     return new_count, skipped_count
 
 
-def _process_chat_posts_if_present(chat_id, title, posts, record_diagnostics=True, diagnostics_out=None):
+def _process_chat_posts_if_present(
+    chat_id, title, posts, record_diagnostics=True, diagnostics_out=None,
+    expected_generation=None, expected_url=None,
+):
     with CHAT_LIFECYCLE_LOCK:
-        if not get_chat_by_id(chat_id):
+        current = get_chat_by_id(chat_id)
+        if (
+            not current or not current.get("is_active")
+            or (expected_url is not None and current.get("max_url") != expected_url)
+            or (expected_generation and current.get("connection_generation") != expected_generation)
+        ):
             for post in posts or []:
                 _cleanup_post_media(post)
             return None
@@ -2977,11 +2987,16 @@ def run_one_parse_cycle():
             processed = _process_chat_posts_if_present(
                 chat_id, title, [post], record_diagnostics=False,
                 diagnostics_out=parse_diagnostics,
+                expected_generation=connection_generation, expected_url=max_url,
             )
             if processed is not None:
                 parse_counts["new"] += processed[0]
                 parse_counts["skipped"] += processed[1]
 
+        job_lock = _parse_job_lock(chat_id)
+        if not job_lock.acquire(blocking=False):
+            results.append(f"ℹ️ <b>{title}</b>: проверка уже выполняется")
+            continue
         try:
             connection_generation = str(
                 chat.get("connection_generation")
@@ -3061,6 +3076,8 @@ def run_one_parse_cycle():
                 results.append(
                     f"❌ <b>{title}</b>: {escape_html(error_str[:200])}"
                 )
+        finally:
+            job_lock.release()
     if not results:
         return "ℹ️ Нет результатов"
     report = "\n\n".join(results)
@@ -3075,7 +3092,62 @@ def run_one_parse_cycle():
     )
     return header + report
 
-def process_single_chat(chat):
+def _parse_job_lock(chat_id):
+    with _parse_jobs_lock:
+        return _parse_job_locks.setdefault(int(chat_id), threading.Lock())
+
+
+def process_single_chat(chat, wait=False):
+    """Serialize scans of one source, including scans requested on connection."""
+    chat_id = int(chat["chat_id"])
+    job_lock = _parse_job_lock(chat_id)
+    if not job_lock.acquire(blocking=wait):
+        return False
+    try:
+        current = get_chat_by_id(chat_id)
+        if not current or not current.get("is_active") or not current.get("max_url"):
+            return False
+        return _process_single_chat(current)
+    finally:
+        job_lock.release()
+
+
+def _request_chat_parse(chat_id):
+    """Start a connected source without waiting for the next global cycle."""
+    chat_id = int(chat_id)
+    with _parse_jobs_lock:
+        if chat_id in _requested_parse_jobs:
+            _parse_jobs_pending.add(chat_id)
+            return False
+        _requested_parse_jobs.add(chat_id)
+
+    def run():
+        while True:
+            try:
+                chat = get_chat_by_id(chat_id)
+                if chat:
+                    process_single_chat(chat, wait=True)
+            except Exception as error:
+                debug_logger.exception("MAX_IMMEDIATE_PARSE_FAILED chat_id=%s error_type=%s",
+                                       chat_id, type(error).__name__)
+            with _parse_jobs_lock:
+                if chat_id in _parse_jobs_pending:
+                    _parse_jobs_pending.discard(chat_id)
+                    continue
+                _requested_parse_jobs.discard(chat_id)
+                return
+
+    try:
+        threading.Thread(target=run, daemon=True, name=f"max-parse-{chat_id}").start()
+    except Exception:
+        with _parse_jobs_lock:
+            _requested_parse_jobs.discard(chat_id)
+            _parse_jobs_pending.discard(chat_id)
+        raise
+    return True
+
+
+def _process_single_chat(chat):
     chat_id = chat["chat_id"]
     max_url = chat["max_url"]
     title = chat["title"]
@@ -3086,6 +3158,7 @@ def process_single_chat(chat):
         processed = _process_chat_posts_if_present(
             chat_id, title, [post], record_diagnostics=False,
             diagnostics_out=parse_diagnostics,
+            expected_generation=connection_generation, expected_url=max_url,
         )
         if processed is not None:
             parse_counts["new"] += processed[0]
@@ -3138,7 +3211,6 @@ def process_single_chat(chat):
         return False
 
 def background_parser():
-    time.sleep(5)
     while True:
         cycle_started = time.monotonic()
         try:
@@ -3693,6 +3765,7 @@ def _complete_login(target_chat_id, output_chat_id):
             return True
         if chat and chat.get("max_url"):
             toggle_chat(target_chat_id, True)
+            _request_chat_parse(target_chat_id)
             _sync_max_send_button(int(target_chat_id))
     bot.send_message(
         output_chat_id,
@@ -8131,139 +8204,154 @@ def _sync_send_to_max_command_menu(chat_id, chat=None, force_disabled=False):
     return True
 
 
-def _latest_parser_anchor_for_destination(destination_chat_id, eligible_chat_ids):
+def _parser_anchors_for_destination(destination_chat_id, eligible_chat_ids):
+    """Return incoming Telegram message IDs, newest first, across linked sources."""
     eligible_chat_ids = {int(value) for value in eligible_chat_ids}
     candidates = []
     for record in _sent_parser_records_snapshot():
-        if str(record.get("origin") or "") == "bot" or record.get("is_outgoing"):
+        if record.get("origin") == "bot" or record.get("is_outgoing"):
             continue
         try:
-            source_chat_id = int(record.get("chat_id") or 0)
-            record_destination = int(
-                record.get("destination_chat_id") or record.get("chat_id") or 0
-            )
-            message_ids = [int(value) for value in record.get("message_ids") or []]
-            if source_chat_id not in eligible_chat_ids or record_destination != int(destination_chat_id) or not message_ids:
+            source_id = int(record.get("chat_id") or 0)
+            destination = int(record.get("destination_chat_id") or record.get("chat_id") or 0)
+            ids = [int(value) for value in record.get("message_ids") or []]
+            if source_id not in eligible_chat_ids or destination != int(destination_chat_id) or not ids:
                 continue
-            # A send and a parse can overlap. Reconcile records made before
-            # the outgoing marker was saved, including already-cached rows.
             if is_max_outbound_post({
                 "source_id": record.get("source_id"),
                 "source_id_is_index": record.get("source_id_is_index"),
-                "name": record.get("name"),
-                "text": record.get("full_text"),
-                "date": record.get("date"),
-                "time": record.get("time"),
+                "name": record.get("name"), "text": record.get("full_text"),
+                "date": record.get("date"), "time": record.get("time"),
                 "media_visual_hashes": record.get("media_visual_hashes") or [],
-            }, source_chat_id):
+            }, source_id):
                 continue
-            # Telegram message IDs increase within a destination chat, so they
-            # give a reliable global order across several MAX sources routed to
-            # the same Telegram destination.
-            candidates.append((max(message_ids), source_chat_id))
+            candidates.extend((message_id, source_id) for message_id in ids)
         except (TypeError, ValueError):
             continue
-    return max(candidates) if candidates else None
+    return sorted(set(candidates), reverse=True)
+
+
+def _latest_parser_anchor_for_destination(destination_chat_id, eligible_chat_ids):
+    anchors = _parser_anchors_for_destination(destination_chat_id, eligible_chat_ids)
+    return anchors[0] if anchors else None
+
+
+def _schedule_max_send_button_sync(chat_id):
+    """Coalesce updates while ensuring a post arriving during sync is handled."""
+    chat_id = int(chat_id)
+    with _button_refresh_lock:
+        _button_refresh_pending.add(chat_id)
+        if chat_id in _button_refresh_running:
+            return
+        _button_refresh_running.add(chat_id)
+
+    def run():
+        while True:
+            time.sleep(0.3)
+            with _button_refresh_lock:
+                _button_refresh_pending.discard(chat_id)
+            try:
+                _sync_max_send_button(chat_id)
+            except Exception as error:
+                debug_logger.warning("MAX_SEND_BUTTON_ASYNC_SYNC_FAILED chat_id=%s error_type=%s",
+                                     chat_id, type(error).__name__)
+            with _button_refresh_lock:
+                if chat_id not in _button_refresh_pending:
+                    _button_refresh_running.discard(chat_id)
+                    return
+
+    try:
+        threading.Thread(target=run, daemon=True, name=f"max-button-{chat_id}").start()
+    except Exception:
+        with _button_refresh_lock:
+            _button_refresh_running.discard(chat_id)
+            _button_refresh_pending.discard(chat_id)
+        raise
 
 
 def _sync_max_send_button(chat_id, anchor_message_id=None, destination_chat_id=None):
-    """Keep exactly one MAX-send link on the newest message in a destination."""
+    """Attach the new keyboard before removing the old one."""
     with _max_send_button_sync_lock:
         chat_id = int(chat_id)
         chat = get_chat_by_id(chat_id)
         if not chat:
             return False
         _sync_send_to_max_command_menu(chat_id, chat)
-        destination_chat_id = int(
-            destination_chat_id or chat.get("destination_chat_id") or chat["chat_id"]
-        )
+        destination_chat_id = int(destination_chat_id or chat.get("destination_chat_id") or chat_id)
         destination_type = str(chat.get("destination_type") or "group")
         try:
             all_chats = get_all_chats()
         except Exception as error:
-            debug_logger.warning(
-                "MAX_SEND_BUTTON_SCOPE_LOAD_FAILED chat_id=%s error_type=%s",
-                chat_id, type(error).__name__,
-            )
+            debug_logger.warning("MAX_SEND_BUTTON_SCOPE_LOAD_FAILED chat_id=%s error_type=%s",
+                                 chat_id, type(error).__name__)
             all_chats = [chat]
-
-        scoped_chats = []
+        scoped = []
         for candidate in all_chats:
             try:
-                candidate_destination = int(
-                    candidate.get("destination_chat_id") or candidate["chat_id"]
-                )
-                candidate_type = str(candidate.get("destination_type") or "group")
-                if candidate_destination == destination_chat_id and candidate_type == destination_type:
-                    scoped_chats.append(candidate)
+                destination = int(candidate.get("destination_chat_id") or candidate["chat_id"])
+                if destination == destination_chat_id and str(candidate.get("destination_type") or "group") == destination_type:
+                    scoped.append(candidate)
             except (KeyError, TypeError, ValueError):
                 continue
-        if not any(int(item.get("chat_id") or 0) == chat_id for item in scoped_chats):
-            scoped_chats.append(chat)
-
-        eligible = [item for item in scoped_chats if _max_send_button_is_eligible(item)]
-        eligible_ids = {int(item.get("chat_id") or 0) for item in eligible}
-        latest = _latest_parser_anchor_for_destination(destination_chat_id, eligible_ids)
-        winner_chat_id = int(latest[1]) if latest else None
-        target_id = int(latest[0]) if latest else None
-
-        # Only recorded incoming MAX posts can own the button. In particular,
-        # admin copies and Telegram-to-MAX echoes are never valid anchors.
-        # Remove the stale inline keyboard from every older anchor in this
-        # destination, including anchors belonging to another linked MAX chat.
-        for candidate in scoped_chats:
+        if not any(int(item.get("chat_id") or 0) == chat_id for item in scoped):
+            scoped.append(chat)
+        eligible = {int(item["chat_id"]) for item in scoped if _max_send_button_is_eligible(item)}
+        anchors = _parser_anchors_for_destination(destination_chat_id, eligible)
+        if not anchors:
+            # Older installations may still have the saved button anchor but
+            # no sent-message history. Restore it without a new MAX message.
+            for candidate in scoped:
+                source_id = int(candidate.get("chat_id") or 0)
+                saved_id = int(candidate.get("max_send_button_message_id") or 0)
+                if (source_id in eligible and saved_id > 0
+                        and not _sent_record_is_outgoing_anchor(source_id, destination_chat_id, saved_id)):
+                    anchors.append((saved_id, source_id))
+            anchors.sort(reverse=True)
+        winner = None
+        for target_id, source_id in anchors:
             try:
-                candidate_id = int(candidate["chat_id"])
-                existing_id = int(candidate.get("max_send_button_message_id") or 0)
-            except (KeyError, TypeError, ValueError):
-                continue
-            if not existing_id or (candidate_id == winner_chat_id and existing_id == target_id):
-                continue
-            if not _clear_max_send_anchor(candidate_id, destination_chat_id, existing_id):
-                debug_logger.info("MAX_SEND_BUTTON_MOVE_RETRY chat_id=%s message_id=%s", candidate_id, existing_id)
+                bot.edit_message_reply_markup(
+                    destination_chat_id, target_id,
+                    reply_markup=_public_max_send_button_keyboard(source_id),
+                )
+                winner = (target_id, source_id)
+                break
+            except Exception as error:
+                error_text = str(error).casefold()
+                if "message is not modified" in error_text:
+                    winner = (target_id, source_id)
+                    break
+                if any(marker in error_text for marker in (
+                    "message to edit not found", "message_id_invalid", "message can't be edited",
+                    "message can not be edited",
+                )):
+                    continue
+                debug_logger.warning("MAX_SEND_BUTTON_ATTACH_FAILED chat_id=%s message_id=%s error=%s",
+                                     source_id, target_id, log_preview(error, 180))
+                # Keep the existing button on transient Telegram failures.
                 return False
-            set_max_send_button_message_id(candidate_id, None)
-
-        if not eligible or target_id is None or winner_chat_id is None:
-            debug_logger.info(
-                "MAX_SEND_BUTTON_NO_ANCHOR chat_id=%s destination_chat_id=%s eligible=%s",
-                chat_id, destination_chat_id, len(eligible),
-            )
+        if not winner and eligible:
+            debug_logger.info("MAX_SEND_BUTTON_NO_ANCHOR chat_id=%s destination_chat_id=%s eligible=%s",
+                              chat_id, destination_chat_id, len(eligible))
             return False
-
-        winner_chat = next(
-            (item for item in eligible if int(item.get("chat_id") or 0) == winner_chat_id),
-            None,
-        )
-        if not winner_chat:
-            return False
-        previous_winner_id = int(winner_chat.get("max_send_button_message_id") or 0)
-        if previous_winner_id and previous_winner_id != target_id:
-            if not _clear_max_send_anchor(winner_chat_id, destination_chat_id, previous_winner_id):
-                return False
-            set_max_send_button_message_id(winner_chat_id, None)
-
-        _remove_legacy_max_send_buttons(destination_chat_id, target_id)
-        keyboard = _public_max_send_button_keyboard(winner_chat_id)
-        try:
-            bot.edit_message_reply_markup(
-                destination_chat_id, target_id, reply_markup=keyboard
-            )
-            set_max_send_button_message_id(winner_chat_id, target_id)
-            debug_logger.info(
-                "MAX_SEND_BUTTON_ATTACHED chat_id=%s destination_chat_id=%s message_id=%s",
-                winner_chat_id, destination_chat_id, target_id,
-            )
+        for candidate in scoped:
+            candidate_id = int(candidate.get("chat_id") or 0)
+            previous_id = int(candidate.get("max_send_button_message_id") or 0)
+            if winner and (candidate_id, previous_id) == (winner[1], winner[0]):
+                continue
+            if previous_id and (not winner or previous_id != winner[0]):
+                if not _clear_max_send_anchor(candidate_id, destination_chat_id, previous_id):
+                    continue
+            if previous_id:
+                set_max_send_button_message_id(candidate_id, None)
+        if winner:
+            target_id, source_id = winner
+            set_max_send_button_message_id(source_id, target_id)
+            _remove_legacy_max_send_buttons(destination_chat_id, target_id)
+            debug_logger.info("MAX_SEND_BUTTON_ATTACHED chat_id=%s destination_chat_id=%s message_id=%s",
+                              source_id, destination_chat_id, target_id)
             return True
-        except Exception as error:
-            if "message is not modified" in str(error).lower():
-                set_max_send_button_message_id(winner_chat_id, target_id)
-                return True
-            debug_logger.warning(
-                "MAX_SEND_BUTTON_ATTACH_FAILED chat_id=%s message_id=%s error=%s",
-                winner_chat_id, target_id, log_preview(error, 180),
-            )
-            return False
+        return False
 
 
 def _sync_max_send_button_after_scan(chat_id):
@@ -9731,6 +9819,7 @@ def _verify_self_chat_access_impl(
         _clear_session_expiry_notice(activated)
         _clear_max_source_access_failures(chat_id)
         _clear_admin_chat_error_notice(chat_id)
+        _request_chat_parse(chat_id)
         _sync_max_send_button(chat_id)
         status = "✅ Доступ к MAX подтверждён. Пересылка включена."
         report(status)
@@ -9975,6 +10064,7 @@ def _verify_project_chat_access_impl(
             current = get_chat_by_id(chat_id)
             if not current or not current.get("is_active"):
                 raise RuntimeError("CHAT_ACTIVATION_NOT_PERSISTED")
+        _request_chat_parse(chat_id)
         _sync_max_send_button(chat_id)
         if int(pending_state.get("chat_id") or 0) == int(chat_id):
             customer_setup_state.pop(owner_id, None)
@@ -13357,6 +13447,7 @@ def admin_callbacks(call):
             new_active = not bool(chat['is_active'])
             toggle_chat(target_id, new_active)
             if new_active:
+                _request_chat_parse(target_id)
                 _sync_max_send_button(target_id)
             else:
                 _remove_max_send_button(target_id, preserve_anchor=True)
@@ -13992,8 +14083,8 @@ if __name__ == "__main__":
                 print("⚠️ Сервис входа по номеру не запустился; QR-вход остаётся доступен")
         else:
             print("ℹ️ Вход по номеру ждёт REMOTE_AUTH_BASE_URL с HTTPS-доменом; QR-вход доступен")
-        _cleanup_legacy_max_send_buttons()
         threading.Thread(target=background_parser, daemon=True).start()
+        threading.Thread(target=_cleanup_legacy_max_send_buttons, daemon=True).start()
         if PAYMENTS_ENABLED:
             threading.Thread(target=subscription_reminder_loop, daemon=True).start()
         print("✅ Запуск polling...")
