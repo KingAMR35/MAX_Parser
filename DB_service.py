@@ -746,11 +746,11 @@ def register_private_start(user_id: int, username: str = None,
             entitlement = conn.execute("""
                 INSERT INTO telegram_subscription_entitlements
                     (user_id, plan_code, active_until)
-                VALUES (%s, 'multi', CURRENT_TIMESTAMP + INTERVAL '1 month')
+                VALUES (%s, 'multi', CURRENT_TIMESTAMP + INTERVAL '30 days')
                 ON CONFLICT (user_id, plan_code) DO UPDATE SET
                     active_until = GREATEST(
                         telegram_subscription_entitlements.active_until, CURRENT_TIMESTAMP
-                    ) + INTERVAL '1 month',
+                    ) + INTERVAL '30 days',
                     updated_at = CURRENT_TIMESTAMP,
                     reminder_sent_at = NULL
                 RETURNING active_until

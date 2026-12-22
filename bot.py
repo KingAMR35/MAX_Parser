@@ -6838,18 +6838,40 @@ def start_bot(message):
                 message.from_user.id, type(error).__name__,
             )
     track_user(message, user_already_saved=private_start_saved)
-    if welcome_trial_until is not None:
-        try:
-            bot.send_message(
-                message.chat.id,
-                "🎁 Вам начислен бесплатный месяц мульти-подписки. Доступны оба способа подключения и до 10 чатов.",
-                **NO_PREVIEW,
-            )
-        except Exception as error:
-            debug_logger.warning(
-                "WELCOME_TRIAL_NOTICE_FAILED user_id=%s error_type=%s",
-                message.from_user.id, type(error).__name__,
-            )
+    # Complete every /start route first, including links that return early.
+    try:
+        _handle_start_route(message)
+    finally:
+        if welcome_trial_until is not None:
+            _send_welcome_trial_notice(message, welcome_trial_until)
+
+
+def _welcome_trial_notice_text(active_until):
+    expires = active_until.astimezone(ZoneInfo("Europe/Samara")).strftime("%d.%m.%Y в %H:%M")
+    return (
+        "🎉 <b>Вам подарена Мульти-подписка на 30 дней!</b>\n\n"
+        "✅ <b>Подписка уже активна.</b> Доступны оба способа подключения и до 10 чатов.\n\n"
+        f"🗓 <b>Действует до</b> {expires} (время Самары).\n\n"
+        "🚀 Можете сразу подключать MAX_Parser и пользоваться всеми возможностями!"
+    )
+
+
+def _send_welcome_trial_notice(message, active_until):
+    try:
+        bot.send_message(
+            message.chat.id,
+            _welcome_trial_notice_text(active_until),
+            parse_mode="HTML",
+            **NO_PREVIEW,
+        )
+    except Exception as error:
+        debug_logger.warning(
+            "WELCOME_TRIAL_NOTICE_FAILED user_id=%s error_type=%s",
+            message.from_user.id, type(error).__name__,
+        )
+
+
+def _handle_start_route(message):
     if message.chat.type == "private":
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) > 1 and parts[1].startswith("maxsend_"):
