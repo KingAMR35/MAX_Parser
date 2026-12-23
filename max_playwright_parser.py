@@ -143,6 +143,36 @@ def _strip_document_tile_metadata(
     return re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned_lines)).strip()
 
 
+def _save_max_debug_screenshot(page, path: str, chat_id: int) -> str:
+    """Best-effort diagnostics. Chromium capture does not wait for web fonts."""
+    session = None
+    try:
+        session = page.context.new_cdp_session(page)
+        result = session.send("Page.captureScreenshot", {
+            "format": "png", "fromSurface": True, "captureBeyondViewport": False,
+        })
+        data = base64.b64decode(result["data"], validate=True)
+        if not data:
+            raise ValueError("empty screenshot")
+        with open(path, "wb") as output:
+            output.write(data)
+        return path
+    except Exception as exc:
+        debug_logger.debug("MAX_DEBUG_CDP_FAILED chat_id=%s error_type=%s", chat_id, type(exc).__name__)
+    finally:
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+    try:
+        page.screenshot(path=path, full_page=False, animations="disabled", timeout=4000)
+        return path
+    except Exception as exc:
+        debug_logger.warning("MAX_DEBUG_SCREENSHOT_SKIPPED chat_id=%s error_type=%s", chat_id, type(exc).__name__)
+        return ""
+
+
 def _auth_browser_should_be_headless() -> bool:
     """Keep MAX authorization in the background on every host."""
     return True
@@ -2660,26 +2690,40 @@ def save_message_cache():
                 pass
 
 def load_photo_cache():
-    global photo_cache_by_chat
-    photo_cache_by_chat.clear()
-    if os.path.exists(PHOTO_CACHE_FILE):
+    with MESSAGE_CACHE_LOCK:
+        photo_cache_by_chat.clear()
+        if not os.path.exists(PHOTO_CACHE_FILE):
+            return
         try:
-            with open(PHOTO_CACHE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                for chat_id_str, hashes in data.get('by_chat', {}).items():
-                    photo_cache_by_chat[int(chat_id_str)] = set(hashes)
-                photo_cache_by_chat[0] = set(data.get('photo_hashes', []))
-        except Exception:
-            photo_cache_by_chat = {}
+            with open(PHOTO_CACHE_FILE, "r", encoding="utf-8") as source:
+                data = json.load(source)
+            for chat_id, hashes in data.get("by_chat", {}).items():
+                photo_cache_by_chat[int(chat_id)] = set(hashes)
+            if data.get("photo_hashes"):
+                photo_cache_by_chat.setdefault(0, set()).update(data["photo_hashes"])
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            debug_logger.warning("PHOTO_CACHE_LOAD_FAILED error_type=%s", type(exc).__name__)
+
 
 def save_photo_cache():
+    temp_path = None
     try:
-        with open(PHOTO_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump({
-                'by_chat': {str(k): list(v) for k, v in photo_cache_by_chat.items()}
-            }, f)
-    except Exception:
-        pass
+        with MESSAGE_CACHE_LOCK:
+            payload = {"by_chat": {str(k): sorted(v) for k, v in photo_cache_by_chat.items()}}
+            directory = os.path.dirname(os.path.abspath(PHOTO_CACHE_FILE))
+            fd, temp_path = tempfile.mkstemp(prefix=".seen_images_", suffix=".tmp", dir=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                json.dump(payload, output)
+            os.replace(temp_path, PHOTO_CACHE_FILE)
+            temp_path = None
+    except (OSError, TypeError, ValueError) as exc:
+        debug_logger.warning("PHOTO_CACHE_SAVE_FAILED error_type=%s", type(exc).__name__)
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 def normalize_for_hash(text: str) -> str:
     if not text:
@@ -3139,6 +3183,123 @@ def _image_visual_hash(data: bytes):
         return None
 
 
+def _photo_content_fingerprint(data: bytes) -> str:
+    """Small comparison signature; never modifies the uploaded image."""
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(data)) as source:
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            aspect = image.width / max(1, image.height)
+            sample = image.resize((24, 24), Image.Resampling.LANCZOS)
+            return f"photo-v1:{aspect:.4f}:{sample.tobytes().hex()}"
+    except Exception:
+        return ""
+
+
+def _same_photo_content_fingerprint(first: str, second: str) -> bool:
+    try:
+        version_a, aspect_a, pixels_a = str(first).split(":", 2)
+        version_b, aspect_b, pixels_b = str(second).split(":", 2)
+        if version_a != "photo-v1" or version_b != "photo-v1":
+            return False
+        a, b = float(aspect_a), float(aspect_b)
+        if min(a, b) <= 0 or abs(a - b) / max(a, b) > 0.02:
+            return False
+        left, right = bytes.fromhex(pixels_a), bytes.fromhex(pixels_b)
+        if len(left) != 1728 or len(right) != 1728:
+            return False
+        differences = [abs(x - y) for x, y in zip(left, right)]
+        return sum(differences) / len(differences) <= 4 and sum(d > 40 for d in differences) <= 17
+    except (TypeError, ValueError):
+        return False
+
+
+def _photo_caption_key(text: str) -> str:
+    normalized = normalize_for_hash(text)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest() if normalized else ""
+
+
+def _photo_media_fingerprint(media: dict) -> str:
+    if media.get("type") != "image":
+        return ""
+    fingerprint = str(media.get("photo_fingerprint") or "")
+    if fingerprint.startswith("photo-v1:"):
+        return fingerprint
+    data = media.get("bytes")
+    if isinstance(data, (bytes, bytearray)) and data:
+        return _photo_content_fingerprint(bytes(data))
+    path = str(media.get("temp_path") or "")
+    if path:
+        try:
+            with open(path, "rb") as source:
+                return _photo_content_fingerprint(source.read(MAX_MEDIA_DOWNLOAD_BYTES + 1))
+        except OSError:
+            pass
+    return ""
+
+
+def _photo_delivery_match(media: dict, chat_id: int, caption: str = "") -> tuple[bool, bool]:
+    """Return whether the photo and its caption were already delivered to this chat."""
+    fingerprint = _photo_media_fingerprint(media)
+    exact_hash = str(media.get("dedupe_hash") or media.get("hash") or "")
+    caption_key = _photo_caption_key(caption)
+    with MESSAGE_CACHE_LOCK:
+        known = set(photo_cache_by_chat.get(chat_id, ()))
+    matched = bool(exact_hash and exact_hash in known)
+    caption_matched = False
+    for entry in known:
+        if not isinstance(entry, str):
+            continue
+        if entry.startswith("photo-v1:") and fingerprint and _same_photo_content_fingerprint(fingerprint, entry):
+            matched = True
+        elif entry.startswith("photo-caption-v1:"):
+            try:
+                _, saved_caption, saved_photo = entry.split(":", 2)
+            except ValueError:
+                continue
+            if caption_key and saved_caption == caption_key and fingerprint and _same_photo_content_fingerprint(fingerprint, saved_photo):
+                matched = True
+                caption_matched = True
+    return matched, caption_matched
+
+
+def mark_photo_delivery_seen(media: dict, chat_id: int, caption: str = "") -> None:
+    fingerprint = _photo_media_fingerprint(media)
+    if not fingerprint:
+        return
+    caption_key = _photo_caption_key(caption)
+    with MESSAGE_CACHE_LOCK:
+        cache = photo_cache_by_chat.setdefault(chat_id, set())
+        cache.add(fingerprint)
+        if caption_key:
+            cache.add(f"photo-caption-v1:{caption_key}:{fingerprint}")
+
+
+def filter_delivered_photos(post: dict, chat_id: int):
+    """Remove previously delivered photos; retain genuinely new captions and other media."""
+    media_files = list(post.get("media_files") or [])
+    caption = str(post.get("text") or "")
+    kept, removed, all_captions_seen = [], 0, True
+    for media in media_files:
+        if not isinstance(media, dict) or media.get("type") != "image":
+            kept.append(media)
+            continue
+        seen, caption_seen = _photo_delivery_match(media, chat_id, caption)
+        if seen:
+            removed += 1
+            all_captions_seen = all_captions_seen and (not caption.strip() or caption_seen)
+        else:
+            kept.append(media)
+    if not removed:
+        return post, 0, False
+    filtered = dict(post)
+    filtered["media_files"] = kept
+    only_duplicate = not kept and all_captions_seen and not any(
+        post.get(key) for key in ("poll", "contact", "location")
+    )
+    return filtered, removed, only_duplicate
+
+
 def _image_color_key(data: bytes) -> str:
     """Keep a small color signature alongside the grayscale image hash."""
     try:
@@ -3555,12 +3716,11 @@ def is_new_media(data=None, chat_id: int = 0, url=None, media_hash=None) -> bool
     return media_hash not in cache
 
 def mark_media_seen(data=None, chat_id: int = 0, url=None, media_hash=None) -> None:
-    if chat_id not in photo_cache_by_chat:
-        photo_cache_by_chat[chat_id] = set()
     if media_hash is None:
         media_hash = get_media_hash(data=data, url=url)
     if media_hash:
-        photo_cache_by_chat[chat_id].add(media_hash)
+        with MESSAGE_CACHE_LOCK:
+            photo_cache_by_chat.setdefault(chat_id, set()).add(media_hash)
 
 def clear_chat_cache(chat_id: int):
     with MESSAGE_CACHE_LOCK:
@@ -7127,7 +7287,7 @@ def parse_max_group_media(
                 page.wait_for_timeout(800)
         if not logged_in:
             debug_path = f"{SESSIONS_DIR}/parse_debug_{chat_id}.png"
-            page.screenshot(path=debug_path, full_page=True)
+            debug_path = _save_max_debug_screenshot(page, debug_path, chat_id)
             raise Exception(f"SESSION_EXPIRED|{debug_path}")
         _goto_max_with_retry(
             page, group_url, chat_id, "переход в чат MAX",
@@ -7159,10 +7319,10 @@ def parse_max_group_media(
         if not _max_chat_route_is_open(group_url, current_url):
             if not _is_logged_in(page):
                 debug_path = f"{SESSIONS_DIR}/parse_debug_{chat_id}.png"
-                page.screenshot(path=debug_path, full_page=True)
+                debug_path = _save_max_debug_screenshot(page, debug_path, chat_id)
                 raise Exception(f"SESSION_EXPIRED|{debug_path}")
             debug_path = f"{SESSIONS_DIR}/wrong_chat_debug_{chat_id}.png"
-            page.screenshot(path=debug_path, full_page=True)
+            debug_path = _save_max_debug_screenshot(page, debug_path, chat_id)
             current_parts = urlparse(current_url)
             debug_logger.error(
                 "MAX_CHAT_ROUTE_MISMATCH chat_id=%s requested_host=%s requested_path=%s current_host=%s current_path=%s",
@@ -7175,7 +7335,7 @@ def parse_max_group_media(
             raise Exception(f"WRONG_CHAT_REDIRECT|{debug_path}")
         if len(page.content()) < 1000:
             debug_path = f"{SESSIONS_DIR}/parse_debug_{chat_id}.png"
-            page.screenshot(path=debug_path, full_page=True)
+            debug_path = _save_max_debug_screenshot(page, debug_path, chat_id)
             raise Exception(f"EMPTY_PAGE|{debug_path}")
         detected_source_type = _detect_max_chat_source_type(page)
         if detected_source_type and source_type_callback:
@@ -7220,7 +7380,7 @@ def parse_max_group_media(
             }""")
             if not card_count and not composer_visible:
                 debug_path = f"{SESSIONS_DIR}/parse_debug_{chat_id}.png"
-                page.screenshot(path=debug_path, full_page=True)
+                debug_path = _save_max_debug_screenshot(page, debug_path, chat_id)
                 raise Exception(f"MAX_CHAT_NO_MESSAGES|{debug_path}")
             debug_logger.info(
                 "MAX_CHAT_ACCESS_VERIFIED chat_id=%s visible_message_cards=%s composer_visible=%s",
@@ -10403,6 +10563,7 @@ def parse_max_group_media(
                 if visual_cache_hash:
                     media["visual_hash"] = visual_cache_hash
                     media["visual_color"] = _image_color_key(bytes(data))
+                    media["photo_fingerprint"] = _photo_content_fingerprint(bytes(data))
                 unique_media.append(media)
                 if media.get("type") == "image" and visual_hash:
                     seen_direct_visual_hashes.append(visual_hash)

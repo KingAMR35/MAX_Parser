@@ -2117,6 +2117,10 @@ def _send_post(
 def _commit_successful_post(chat_id: int, post: dict) -> None:
     mark_message_seen(post, chat_id=chat_id)
     for media in post.get("media_files", []) or []:
+        if not isinstance(media, dict):
+            continue
+        if media.get("type") == "image":
+            mark_photo_delivery_seen(media, chat_id, str(post.get("text") or ""))
         data = media.get("bytes")
         media_hash = media.get("hash")
         if media_hash or (isinstance(data, (bytes, bytearray)) and data):
@@ -2465,9 +2469,24 @@ def _process_posts(
             debug_logger.info("MESSAGE_SKIPPED chat_id=%s source_id=%s reason=seen_cache", chat_id, source_id or "?")
             continue
 
+        delivery_post = post
+        if not force_reparse_send and not force_poll_send:
+            delivery_post, removed_photos, duplicate_only = filter_delivered_photos(post, chat_id)
+            if removed_photos:
+                debug_logger.info(
+                    "MAX_PHOTO_DUPLICATE_SKIPPED chat_id=%s source_id=%s photos=%s entire_post=%s",
+                    chat_id, source_id or "?", removed_photos, duplicate_only,
+                )
+            if duplicate_only:
+                _commit_successful_post(chat_id, post)
+                _cleanup_post_media(post)
+                skipped_count += 1
+                diagnostic_posts.append(_diagnostic_post(post, "skipped", "фотография уже отправлена"))
+                continue
+
         try:
             sent, sent_message_id = _send_post(
-                chat_id, post, destination_chat_id,
+                chat_id, delivery_post, destination_chat_id,
                 force_reparse=force_reparse_send,
             )
             if not sent:
@@ -3305,6 +3324,7 @@ def background_parser():
 
 
 load_message_cache()
+load_photo_cache()
 
 #!==============================================================================
 #! 2) ОСТАЛЬНЫЕ ФУНКЦИИ
@@ -5846,7 +5866,7 @@ SUBSCRIPTION_PRICES = {
     "project": {1: 499, 3: 1199, 12: 5499},
     "multi": {1: 599, 3: 1499, 12: 6499},
 }
-SUBSCRIPTION_DISCOUNT_PERCENT = 50
+SUBSCRIPTION_DISCOUNT_PERCENT = 60
 SUBSCRIPTION_LABELS = {
     "self": "Подключение своего MAX-аккаунта",
     "project": "Подключение аккаунта MAX_Parser",
@@ -7084,17 +7104,15 @@ def subscription_status_command(message):
 def handle_pre_checkout_query(query):
     try:
         order = get_payment_order(query.invoice_payload)
-        expected_amount = None
-        if (
+        valid_order = bool(
             order
             and order["plan_code"] in SUBSCRIPTION_PRICES
             and int(order["duration_months"]) in (1, 3, 12)
-        ):
-            expected_amount = _discounted_price_kopecks(
-                order["plan_code"], int(order["duration_months"])
-            )
+            and int(order["amount"]) == int(query.total_amount)
+            and order["currency"] == query.currency
+        )
         accepted = (
-            expected_amount == int(query.total_amount)
+            valid_order
             and claim_payment_order_for_checkout(
                 payload=query.invoice_payload,
                 user_id=query.from_user.id,
