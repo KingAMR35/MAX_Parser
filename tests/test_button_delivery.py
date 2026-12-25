@@ -117,10 +117,16 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(events[-1], ("edit", 101, keyboard))
         self.assertEqual(records[0]["button_message_ids"], [101])
 
-    def test_outgoing_and_ineligible_posts_have_no_max_keyboard(self):
-        for post, eligible in (({"is_outgoing": True}, True), ({}, False)):
+    def test_outgoing_echo_gets_keyboard_when_delivered_to_telegram(self):
+        scope, events, records, keyboard = self.make_scope(["message"], eligible=True)
+        self.assertEqual(scope["_send_post"](1, {"is_outgoing": True}, -10), (True, 101))
+        self.assertEqual(events, [("message", 101, keyboard)])
+        self.assertEqual(records[0]["button_message_ids"], [101])
+
+    def test_ineligible_posts_have_no_max_keyboard(self):
+        for post in ({"is_outgoing": True}, {}):
             with self.subTest(post=post):
-                scope, events, records, keyboard = self.make_scope(["message"], eligible=eligible)
+                scope, events, records, keyboard = self.make_scope(["message"], eligible=False)
                 scope["_send_post"](1, post, -10)
                 self.assertNotEqual(events[0][2], keyboard)
                 self.assertEqual(records[0]["button_message_ids"], [])
@@ -152,7 +158,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(scope["_sync_max_send_button"](1))
         self.assertEqual(events, [(-10, 50, "button-1")])
 
-    def test_managed_incoming_is_not_reclassified_as_outgoing(self):
+    def test_delivered_outgoing_echo_is_a_valid_anchor(self):
         scope = bot_functions(
             {"_parser_anchors_for_destination"},
             _sent_parser_records_snapshot=lambda: [
@@ -163,7 +169,7 @@ class RecoveryTests(unittest.TestCase):
             ],
             is_max_outbound_post=lambda *_: True,
         )
-        self.assertEqual(scope["_parser_anchors_for_destination"](-10, {1}), [(20, 1)])
+        self.assertEqual(scope["_parser_anchors_for_destination"](-10, {1}), [(30, 1), (20, 1)])
 
     def test_eligibility_excludes_channels_but_allows_groups_and_private_owner(self):
         scope = bot_functions(

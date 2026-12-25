@@ -96,7 +96,8 @@ class ButtonAndJobTests(unittest.TestCase):
                 "max_send_button_message_id": 10}
         records = [{"chat_id": 1, "destination_chat_id": -10, "message_ids": [10]},
                    {"chat_id": 1, "destination_chat_id": -10, "message_ids": [20, 21]},
-                   {"chat_id": 1, "destination_chat_id": -10, "message_ids": [30], "is_outgoing": True}]
+                   {"chat_id": 1, "destination_chat_id": -10, "message_ids": [30], "is_outgoing": True},
+                   {"chat_id": 1, "destination_chat_id": -10, "message_ids": [40], "origin": "bot"}]
         class Bot:
             def edit_message_reply_markup(self, destination, mid, reply_markup):
                 events.append(("attach", mid))
@@ -119,15 +120,15 @@ class ButtonAndJobTests(unittest.TestCase):
         )
         return scope, events
 
-    def test_newest_incoming_button_attached_before_old_removed(self):
+    def test_newest_delivered_button_attached_before_old_removed(self):
         scope, events = self.make_button_scope()
         self.assertTrue(scope["_sync_max_send_button"](1))
-        self.assertEqual(events, [("attach", 21), ("clear", 10), ("save", None), ("save", 21)])
+        self.assertEqual(events, [("attach", 30), ("clear", 10), ("save", None), ("save", 30)])
 
     def test_telegram_failure_preserves_existing_button(self):
         scope, events = self.make_button_scope("network timeout")
         self.assertFalse(scope["_sync_max_send_button"](1))
-        self.assertEqual(events, [("attach", 21)])
+        self.assertEqual(events, [("attach", 30)])
 
     def test_stale_scan_cannot_deliver_after_reconnection(self):
         cleaned, delivered = [], []

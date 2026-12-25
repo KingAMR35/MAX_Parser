@@ -2016,18 +2016,18 @@ def _send_post(
     # Include the action in the initial Telegram request when possible. A later
     # reconciliation keeps it only on the last incoming message.
     button_keyboard = None
-    if not post.get("is_outgoing"):
-        try:
-            button_chat = get_chat_by_id(chat_id)
-            if _max_send_button_is_eligible(button_chat):
-                linked_destination = int(button_chat.get("destination_chat_id") or chat_id)
-                if linked_destination == destination_chat_id:
-                    button_keyboard = _public_max_send_button_keyboard(chat_id)
-        except Exception as error:
-            debug_logger.warning(
-                "MAX_SEND_BUTTON_PREPARE_FAILED chat_id=%s error_type=%s",
-                chat_id, type(error).__name__,
-            )
+    # Telegram-origin echoes also receive the action after being parsed from MAX.
+    try:
+        button_chat = get_chat_by_id(chat_id)
+        if _max_send_button_is_eligible(button_chat):
+            linked_destination = int(button_chat.get("destination_chat_id") or chat_id)
+            if linked_destination == destination_chat_id:
+                button_keyboard = _public_max_send_button_keyboard(chat_id)
+    except Exception as error:
+        debug_logger.warning(
+            "MAX_SEND_BUTTON_PREPARE_FAILED chat_id=%s error_type=%s",
+            chat_id, type(error).__name__,
+        )
     context = {
         "chat_id": chat_id,
         "destination_chat_id": destination_chat_id,
@@ -2498,10 +2498,9 @@ def _process_posts(
                 )
                 continue
             if sent_message_id:
-                if not bool(post.get("is_outgoing")):
-                    latest_sent_message_id = int(sent_message_id)
+                latest_sent_message_id = int(sent_message_id)
             _commit_successful_post(chat_id, post)
-            if sent_message_id and not post.get("is_outgoing"):
+            if sent_message_id:
                 _schedule_max_send_button_sync(chat_id)
             increment_message_count(chat_id)
             new_count += 1
@@ -8293,11 +8292,13 @@ def _sync_send_to_max_command_menu(chat_id, chat=None, force_disabled=False):
 
 
 def _parser_anchors_for_destination(destination_chat_id, eligible_chat_ids):
-    """Return incoming Telegram message IDs, newest first, across linked sources."""
+    """Return delivered parser message IDs, including outgoing echoes, newest first."""
     eligible_chat_ids = {int(value) for value in eligible_chat_ids}
     candidates = []
     for record in _sent_parser_records_snapshot():
-        if record.get("origin") == "bot" or record.get("is_outgoing"):
+        # Outgoing echoes are delivered parser posts too. Unrelated bot
+        # messages must never become anchors.
+        if record.get("origin") == "bot":
             continue
         try:
             source_id = int(record.get("chat_id") or 0)
@@ -8305,15 +8306,7 @@ def _parser_anchors_for_destination(destination_chat_id, eligible_chat_ids):
             ids = [int(value) for value in record.get("message_ids") or []]
             if source_id not in eligible_chat_ids or destination != int(destination_chat_id) or not ids:
                 continue
-            if not record.get("max_button_managed") and is_max_outbound_post({
-                "source_id": record.get("source_id"),
-                "source_id_is_index": record.get("source_id_is_index"),
-                "name": record.get("name"), "text": record.get("full_text"),
-                "date": record.get("date"), "time": record.get("time"),
-                "media_visual_hashes": record.get("media_visual_hashes") or [],
-            }, source_id):
-                continue
-            candidates.extend((message_id, source_id) for message_id in ids)
+            candidates.extend((message_id, source_id) for message_id in ids if message_id > 0)
         except (TypeError, ValueError):
             continue
     return sorted(set(candidates), reverse=True)
@@ -8404,8 +8397,7 @@ def _sync_max_send_button(chat_id, anchor_message_id=None, destination_chat_id=N
         for candidate in scoped:
             source_id = int(candidate.get("chat_id") or 0)
             saved_id = int(candidate.get("max_send_button_message_id") or 0)
-            if (source_id in eligible and saved_id > 0
-                    and not _sent_record_is_outgoing_anchor(source_id, destination_chat_id, saved_id)):
+            if source_id in eligible and saved_id > 0:
                 anchors.append((saved_id, source_id))
         anchors = sorted(set(anchors), reverse=True)
         winner = None
